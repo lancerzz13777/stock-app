@@ -38,11 +38,12 @@ MENU_BUTTONS = [
     ["💼 Wallet", "📊 Picks", "⚡ Day scan"],
     ["📉 Dips", "📰 News", "📒 Paper results"],
     ["🧪 Strategy Lab", "🏦 My demat", "❓ Help"],
+    ["🌐 Dashboard"],
 ]
 # What each button does (mapped to the same commands you can type)
 BUTTON_COMMANDS = {
     "💼 Wallet": "/wallet", "📊 Picks": "/picks", "⚡ Day scan": "/day", "📉 Dips": "/dips",
-    "📰 News": "/news", "📒 Paper results": "/paper", "🧪 Strategy Lab": "/lab", "🏦 My demat": "/demat", "❓ Help": "/help",
+    "📰 News": "/news", "📒 Paper results": "/paper", "🧪 Strategy Lab": "/lab", "🏦 My demat": "/demat", "🌐 Dashboard": "/dashboard", "❓ Help": "/help",
 }
 
 

@@ -58,46 +58,116 @@ class Agents(unittest.TestCase):
 
 
 class LiveMessages(unittest.TestCase):
-    def test_live_record_is_never_wiped_and_refuses_hindsight_trades(self):
-        import sqlite3
-        con = sqlite3.connect(":memory:")
-        t = lambda s, at, exit=None: {"symbol": s, "qty": 2, "entry": 100.0, "entry_time": at, "exit": exit,
-                                      "exit_time": None if exit is None else "10:00", "reason": "open" if exit is None else "stop",
-                                      "pnl": None if exit is None else -3.0, "context": {}}
-        d = "2026-11-25"
-        self.assertEqual(len(agents.save_live(con, d, "breakout", [t("A", "09:30")], "09:20")), 1)
-        agents.save_live(con, d, "breakout", [], "09:40")                         # a broken replay finds nothing...
-        self.assertEqual(con.execute("SELECT COUNT(*) FROM agent_trades").fetchone()[0], 1)  # ...the record stays
-        got = agents.save_live(con, d, "breakout", [t("A", "09:30", 98.0), t("B", "09:30")], "10:45")
-        self.assertEqual([x["symbol"] for x in got], ["A"])                      # B "bought at 9:30" seen at 11: refused
-        agents.save_live(con, d, "breakout", [t("A", "09:30")], "10:50")          # revised candles can't reopen it
-        self.assertEqual(con.execute("SELECT exit FROM agent_trades WHERE symbol='A'").fetchone()[0], 98.0)
-        agents.save_live(con, d, "quant", [t("C", "09:30")], "09:20")
-        today = {"C": candles([100.0] * 71 + [105.0] * 4, day=date(2026, 11, 25))}
-        agents.close_leftovers(con, d, "quant", today, load_config())                # still open after 3:15: closed there
-        exit_, reason, pnl = con.execute("SELECT exit, reason, pnl FROM agent_trades WHERE symbol='C'").fetchone()
-        self.assertEqual(reason, "closed 3:15")
-        self.assertAlmostEqual(exit_, 105 * (1 - agents.SLIPPAGE), places=2)
-        self.assertGreater(pnl, 0)
-
-    def test_each_trade_is_announced_once_even_after_a_restart(self):
+    def setUp(self):
         import os, tempfile
-        from datetime import datetime
         from unittest import mock
         from screener import db, intraday, live
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        con = db.connect(os.path.join(d.name, "t.db"))
-        self.addCleanup(con.close)
-        bars = {"X": two_days([100.0 + 0.01 * k for k in range(75)])}
-        at = lambda h, m: datetime(2026, 11, 20, h, m, tzinfo=intraday.IST)
-        with mock.patch.object(live, "candles", lambda *a, **k: bars),                 mock.patch.object(intraday, "liquid_universe", lambda *a: ["X"]):
-            bought = agents.live_cycle(con, load_config(), {"X"}, at(9, 36))
-            closed = agents.live_cycle(con, load_config(), {"X"}, at(15, 31))
-            again = agents.live_cycle(con, load_config(), {"X"}, at(15, 31))  # same as a restart: state is in the DB
-        self.assertEqual(len(bought), 1)                                    # Quant Bot bought at 9:30
-        self.assertEqual(len(closed), 1)                                    # and closed at 3:15
-        self.assertEqual(again, [])
+        self.con = db.connect(os.path.join(d.name, "t.db"))
+        self.addCleanup(self.con.close)
+        self.cfg, self.bars = load_config(), {}
+        for p in (mock.patch.object(live, "candles", lambda syms, *a, **k: {s: self.bars[s] for s in syms if s in self.bars}),
+                  mock.patch.object(intraday, "liquid_universe", lambda *a: sorted(self.bars))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def at(self, hm, picks=("X",)):
+        from datetime import datetime
+        from screener import intraday
+        h, m = map(int, hm.split(":"))
+        return agents.live_cycle(self.con, self.cfg, set(picks), datetime(2026, 11, 20, h, m, 20, tzinfo=intraday.IST))
+
+    def rows(self):
+        return self.con.execute("SELECT agent, symbol, entry_time, exit, reason FROM agent_trades WHERE mode='live'").fetchall()
+
+    def report(self, hm):
+        from datetime import datetime
+        from screener import intraday
+        h, m = map(int, hm.split(":"))
+        return agents.report(self.con, self.cfg, datetime(2026, 11, 20, h, m, tzinfo=intraday.IST))
+
+    def test_each_trade_is_announced_once_even_after_a_restart(self):
+        self.bars = {"X": two_days([100.0 + 0.01 * k for k in range(75)])}
+        self.assertEqual(len(self.at("09:35")), 1)                      # Quant Bot bought at 9:30
+        self.assertEqual(self.at("09:35"), [])                          # a restart: state is in the database
+        self.assertEqual(len(self.at("15:20")), 1)                      # closed at 3:15
+        self.assertEqual(self.at("15:25"), [])
+        self.assertEqual(self.rows()[0][4], "closed 3:15")
+
+    def test_a_broken_or_revised_feed_never_changes_the_record(self):
+        good = two_days([100.0 + 0.01 * k for k in range(75)])
+        self.bars = {"X": good}
+        self.at("09:35")
+        self.bars = {"X": good[good.index < f"{DAY} 00:00"]}            # only yesterday's candles arrive
+        self.assertEqual(self.at("10:00"), [])
+        self.bars = {}
+        self.assertEqual(self.at("10:05"), [])
+        self.bars = {"X": two_days([100.0, 100.0, 100.0, 99.0] + [100.0] * 71)}  # revised: no buy signal at 9:30 any more
+        self.at("10:10")
+        self.assertEqual([r[:4] for r in self.rows()], [("quant", "X", "09:30", None)])
+
+    def test_stop_and_money_are_remembered_not_replayed(self):
+        self.bars = {"X": two_days([100.0 + 0.01 * k for k in range(75)])}
+        self.at("09:35")
+        self.con.execute("UPDATE agent_trades SET stop=99.99")          # the saved stop is what counts
+        msgs = self.at("09:40")
+        self.assertIn("stop", msgs[0])
+        self.assertEqual(len(self.rows()), 1)                           # and it isn't bought a second time
+        self.at("09:45")
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_a_late_candle_can_still_be_bought_but_an_old_one_cannot(self):
+        up = [100.0 + 0.01 * k for k in range(75)]
+        self.bars = {s: two_days(up) for s in ("A", "B", "C", "X")}
+        late = self.bars.pop("X")
+        self.at("09:35", picks=())
+        self.bars["X"] = late                                           # X's candles arrive 10 minutes late
+        self.assertEqual(len(self.at("09:45")), 1)
+        self.bars["Z"] = two_days(up)
+        self.assertEqual(self.at("10:30", picks=("Z",)), [])            # an hour late: no one could have bought at 9:30
+
+    def test_the_report_waits_for_candles_and_never_makes_up_a_price(self):
+        good = two_days([100.0 + 0.01 * k for k in range(75)])
+        self.bars = {"X": good}
+        self.at("09:35")
+        self.bars = {"X": good[good.index < f"{DAY} 12:00"]}            # the internet drops from noon
+        self.assertIsNone(self.report("15:31"))
+        self.assertIsNone(self.rows()[0][3])
+        self.bars = {"X": good}                                         # it comes back
+        self.assertIn("Quant Bot", self.report("16:10"))
+        self.assertEqual(self.rows()[0][4], "closed 3:15")
+        self.assertAlmostEqual(self.rows()[0][3], good.loc[f"{DAY} 15:15", "open"] * (1 - agents.SLIPPAGE), places=2)
+
+    def test_the_limits_hold_over_a_whole_day_of_cycles(self):
+        import json
+        from screener.db import set_state
+        set_state(self.con, "agents_lessons", json.dumps({"made": "2026-11-19", "breakout": {"size": 1.5, "avoid": []}}))
+        path = [100.0] * 6 + [101.0] + [101.2] * 68
+        self.bars = {f"S{i}": two_days(path, [1000] * 6 + [5000] + [1000] * 68) for i in range(8)}
+        for k in range(4, 75):
+            self.at(f"{(9 * 60 + 15 + 5 * k) // 60:02d}:{(9 * 60 + 15 + 5 * k) % 60:02d}", picks=self.bars)
+        got = self.con.execute("SELECT agent, COUNT(*), MAX(qty * entry), SUM(exit IS NULL) FROM agent_trades "
+                               "WHERE mode='live' GROUP BY agent").fetchall()
+        for key, n, biggest, still_open in got:
+            a = agents.BY_KEY[key]
+            self.assertEqual(n, a.max_trades)
+            self.assertLessEqual(biggest, a.per_trade)                  # old lessons said 150%: the limit wins
+            self.assertEqual(still_open, 0)
+
+    def test_a_held_stock_without_candles_waits(self):
+        up = [100.0 + 0.01 * k for k in range(75)]
+        self.bars = {s: two_days(up) for s in ("A", "B", "C", "X")}
+        self.at("09:35")
+        del self.bars["X"]
+        self.assertEqual(self.at("10:00", picks=()), [])                # 3 of 4 stocks: the cycle runs, X has no candles
+        self.assertEqual([r[3] for r in self.rows()], [None])
+
+    def test_a_holiday_gives_no_report_and_a_day_without_trades_does(self):
+        self.assertEqual(self.report("15:31"), "")
+        self.bars = {"X": two_days([100.0] * 75)}
+        self.at("11:00", picks=())
+        self.assertIn("results", self.report("15:31"))
 
 
 class Dashboard(unittest.TestCase):
@@ -108,15 +178,51 @@ class Dashboard(unittest.TestCase):
         self.addCleanup(d.cleanup)
         con = db.connect(os.path.join(d.name, "t.db"))
         self.addCleanup(con.close)
-        agents.save(con, "2026-11-20", "breakout", [
+        agents.save(con, "2026-11-27", "breakout", [{"symbol": "OLD", "qty": 1, "entry": 1.0, "entry_time": "09:30",
+            "exit": 2.0, "exit_time": "10:00", "reason": "target", "pnl": 999.0}], "live")  # before RECORD_FROM: shown, not counted
+        agents.save(con, "2026-12-01", "breakout", [
             {"symbol": "A", "qty": 10, "entry": 100.0, "entry_time": "09:30", "exit": 102.0, "exit_time": "10:00",
              "reason": "target", "pnl": 18.5},
             {"symbol": "B", "qty": 5, "entry": 200.0, "entry_time": "10:05", "exit": None, "exit_time": None,
              "reason": "open", "pnl": None}], "live")
         out = json.loads(json.dumps(web.data(con), allow_nan=False))       # NaN would make the page fail
-        self.assertEqual(out["day"], "2026-11-20")
+        self.assertEqual(out["day"], "2026-12-01")
         self.assertEqual(len(out["trades"]), 2)
         self.assertEqual(sum(a["pnl"] for a in out["all_time"]), 18.5)    # the open trade isn't counted yet
+
+
+    def test_served_over_http_fast_read_only_and_with_errors_shown(self):
+        import json, os, socket, tempfile, threading, time, urllib.error, urllib.request
+        from unittest import mock
+        from screener import db, web
+        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(d.cleanup)
+        cfg = load_config()
+        cfg["data"]["db_path"] = os.path.join(d.name, "t.db")
+        with socket.socket() as k:
+            k.bind(("127.0.0.1", 0))
+            port = k.getsockname()[1]
+        threading.Thread(target=web.serve, args=(cfg, "127.0.0.1", port), daemon=True).start()
+        get = lambda path, h={}: urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=h), timeout=20)
+        for _ in range(50):
+            try:
+                page = get("/").read()
+                break
+            except OSError:
+                time.sleep(0.1)
+        self.assertIn(b"Agents Trading Desk", page)
+        w = db.connect(cfg["data"]["db_path"])
+        self.addCleanup(w.close)
+        w.execute("BEGIN IMMEDIATE")                                     # the bot is in the middle of writing...
+        self.assertEqual(json.load(get("/api"))["trades"], [])           # ...and the page still answers
+        w.rollback()
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            get("/api", {"Cf-Connecting-Ip": "1.2.3.4"})
+        self.assertEqual(e.exception.code, 403)
+        with mock.patch.object(web, "data", side_effect=RuntimeError("boom")), mock.patch("screener.bot.log"):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                get("/api?day=2020-01-01")
+        self.assertEqual(e.exception.code, 503)                          # an error is an answer, not a dropped line
 
 
 class Learning(unittest.TestCase):
@@ -135,7 +241,7 @@ class Learning(unittest.TestCase):
                 ctx = {"time": "9:30-10:30", "market": mkt, "move": "up 0-2%", "volume": "volume below 2x"}
                 rows.append((day, "breakout", f"S{mkt[7]}", 1, 100, "10:00", 101, "11:00",
                              "stop" if pnl < 0 else "target", pnl + i % 3, "backtest", json.dumps(ctx)))
-        con.executemany("INSERT INTO agent_trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        con.executemany("INSERT INTO agent_trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)", rows)
         les = agents.learn(con, "2026-11-05")["breakout"]
         self.assertIn(["market", "market down"], les["avoid"])
         self.assertNotIn(["market", "market up"], les["avoid"])

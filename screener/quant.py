@@ -237,7 +237,9 @@ def research(con, cfg: dict, survivors_only: bool = False) -> dict:
     r_test = ex_returns(eq)
     r_test = r_test[r_test.index > split]
     lt, ft = ic_stats(learned_ic[learned_ic.index > split]), ic_stats(combo_ic[combo_ic.index > split])
-    use_learned = lt["n"] > 0 and lt["ic"] >= ft["ic"]
+    # chosen on the choosing years only (choosing by the unseen years would be peeking), on months both mixes exist
+    both = learned_ic[learned_ic.index <= split].dropna().index.intersection(combo_ic.dropna().index)
+    use_learned = len(both) > 0 and lt["n"] > 0 and learned_ic[both].mean() >= combo_ic[both].mean()
     live = learned if use_learned else combo
     latest = live.iloc[-1].where(mask.iloc[-1]).dropna().sort_values(ascending=False)
     return {

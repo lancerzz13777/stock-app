@@ -36,6 +36,8 @@ def ensure(con):
         CREATE TABLE IF NOT EXISTS fund_scores (date TEXT, symbol TEXT, score REAL, close REAL, PRIMARY KEY (date, symbol));
         CREATE TABLE IF NOT EXISTS fund_ic (date TEXT PRIMARY KEY, ic REAL, n INTEGER);
     """)
+    if "last" not in [r[1] for r in con.execute("PRAGMA table_info(fund_positions)")]:
+        con.execute("ALTER TABLE fund_positions ADD COLUMN last REAL")  # price at the last valuation: shows a split
 
 
 def _days(con) -> list[str]:
@@ -55,6 +57,33 @@ def _opens(con, day: str) -> dict[str, float]:
     px = _last_closes(con, day)
     px.update({s: o for s, o in con.execute("SELECT symbol, open FROM prices WHERE date=? AND open > 0", (day,))})
     return px
+
+
+def _close_of(con, symbol: str, day: str) -> float | None:
+    """One stock's last close up to `day`. Uses the index (the all-stocks version reads the whole price table:
+    up to 50 s on the laptop's disk, which is what kept the dashboard on "Loading")."""
+    since = (pd.Timestamp(day) - pd.Timedelta(days=45)).date().isoformat()
+    r = con.execute("SELECT close FROM prices WHERE symbol=? AND date BETWEEN ? AND ? AND close > 0 "
+                    "ORDER BY date DESC LIMIT 1", (symbol, since, day)).fetchone()
+    return r and r[0]
+
+
+def _splits(con, day: str) -> list[str]:
+    """A split or bonus changes the price, not what the holding is worth: scales the share count (same 40% rule as
+    prices.fill_from_nse). Without this a 1:5 split would look like an 80% loss."""
+    out = []
+    for s, q, cost, last in con.execute("SELECT symbol, qty, cost, last FROM fund_positions WHERE last > 0").fetchall():
+        o = con.execute("SELECT open, close FROM prices WHERE symbol=? AND date=? AND open > 0 AND close > 0", (s, day)).fetchone()
+        if not o or min(abs(x / last - 1) for x in o) <= 0.4:  # open and close must agree: one bad price is no split
+            continue
+        r = last / o[0]
+        r = round(r * 2) / 2 if r > 1 else 1 / max(1, round(1 / r))  # 1:5 split = 5, bonus 1:1 = 2, 3:2 = 1.5, reverse 10:1 = 0.1
+        if r == 1:
+            continue  # a 40% jump that is no split
+        con.execute("UPDATE fund_positions SET qty=?, cost=?, last=? WHERE symbol=?", (round(q * r), cost / r, last / r, s))
+        out.append(f"{s}: {q} → {round(q * r)} shares")
+    con.commit()
+    return out
 
 
 def _cash(con, cfg) -> float:
@@ -116,7 +145,7 @@ def rebalance(con, cfg: dict, plan: dict, day: str, at_open: bool = False) -> di
             continue
         fee = side_charges(q * px[s], "buy", ch).total
         cash -= q * px[s] + fee
-        con.execute("INSERT INTO fund_positions VALUES (?,?,?)", (s, q, px[s]))
+        con.execute("INSERT INTO fund_positions (symbol, qty, cost) VALUES (?,?,?)", (s, q, px[s]))
         con.execute("INSERT INTO fund_trades VALUES (?,?,?,?,?,?)", (day, s, "BUY", q, px[s], fee))
         bought.append(s)
     con.executemany("INSERT OR REPLACE INTO fund_scores VALUES (?,?,?,?)",
@@ -131,7 +160,8 @@ def rebalance(con, cfg: dict, plan: dict, day: str, at_open: bool = False) -> di
 def mark(con, cfg: dict, day: str) -> None:
     """Values the fund at the day's closes and checks the IC of every ranking that is now a month old."""
     days = [d for d in _days(con) if d <= day]
-    px = _last_closes(con, day)
+    px = {s: _close_of(con, s, day) or c for s, (_, c) in _positions(con).items()}
+    con.executemany("UPDATE fund_positions SET last=? WHERE symbol=?", [(v, s) for s, v in px.items()])
     nav = _cash(con, cfg) + sum(q * px.get(s, c) for s, (q, c) in _positions(con).items())
     nifty = con.execute("SELECT close FROM prices WHERE symbol='^NSEI' AND date=?", (day,)).fetchone()
     con.execute("INSERT OR REPLACE INTO fund_nav VALUES (?,?,?,?)", (day, nav, _cash(con, cfg), nifty and nifty[0]))
@@ -149,12 +179,11 @@ def mark(con, cfg: dict, day: str) -> None:
 
 
 def summary(con, cfg: dict) -> dict:
-    ensure(con)
     nav = pd.read_sql_query("SELECT date, nav, nifty FROM fund_nav ORDER BY date", con)
     start = float(cfg["fund"]["capital"])
     days = _days(con)
-    px = _last_closes(con, days[-1]) if days else {}
-    hold = [{"symbol": s, "qty": q, "cost": c, "price": px.get(s, c), "pnl_pct": (px.get(s, c) / c - 1) * 100}
+    px = {s: (days and _close_of(con, s, days[-1])) or c for s, (_, c) in _positions(con).items()}
+    hold = [{"symbol": s, "qty": q, "cost": c, "price": px[s], "pnl_pct": (px[s] / c - 1) * 100}
             for s, (q, c) in sorted(_positions(con).items())]
     ics = pd.read_sql_query("SELECT date, ic, n FROM fund_ic ORDER BY date", con)
     st = quant.ic_stats(ics["ic"]) if len(ics) else {"ic": None, "t": None, "n": 0}
@@ -178,6 +207,7 @@ def evening(con, cfg: dict, day: str) -> str | None:
         return None
     ensure(con)
     moved, waiting, decided = None, None, None
+    split = _splits(con, day)
     pending = json.loads(get_state(con, "fund_pending") or "null")
     trades_today = con.execute("SELECT 1 FROM prices WHERE symbol='^NSEI' AND date=?", (day,)).fetchone()
     if pending and day > pending["decided"] and trades_today:
@@ -197,6 +227,8 @@ def evening(con, cfg: dict, day: str) -> str | None:
             + (f" vs Nifty {s['nifty_pct']:+.1f}%" if s["nifty_pct"] is not None else "") + f" since {s['since']}")
     if s["live_ic"] is not None and s["backtest"]:
         line += f"\nLive IC {s['live_ic']:+.3f} over {s['ic_months']} month(s) vs backtest {s['backtest']['ic']:+.3f}"
+    if split:
+        line += "\n✂️ Split or bonus, share count adjusted: " + "; ".join(split)
     if decided:
         line += "\n🔄 Re-balance due: the fund trades at tomorrow's opening prices."
     if waiting:
@@ -240,7 +272,7 @@ def scorecard(con, cfg: dict, day: str) -> str | None:
         out.append(f"Live IC {s['live_ic']:+.3f} over {s['ic_months']} month(s) vs backtest {s['backtest']['ic']:+.3f}"
                    + (" ✅" if s["live_ic"] > 0 else " ⚠️ (watch: near zero for 6+ months means the edge faded)"))
     wk = pd.read_sql_query("SELECT agent, pnl FROM agent_trades WHERE mode='live' AND pnl IS NOT NULL AND day >= ? AND day <= ?",
-                           con, params=(week0, day))
+                           con, params=(max(week0, agents.RECORD_FROM), day))
     if len(wk):
         g = wk.groupby("agent")["pnl"].agg(["sum", "count", lambda p: (p > 0).mean() * 100])
         g.columns = ["pnl", "n", "won"]
@@ -266,8 +298,9 @@ def backup(con, path) -> int:
     """Copies the tables that can't be re-downloaded into a small separate SQLite file."""
     import sqlite3
     from pathlib import Path
-    Path(path).unlink(missing_ok=True)
-    out, n = sqlite3.connect(path), 0
+    tmp = Path(str(path) + ".new")  # the old backup stays until the new one is complete
+    tmp.unlink(missing_ok=True)
+    out, n = sqlite3.connect(tmp), 0
     have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for t in BACKUP_TABLES:
         if t in have:
@@ -276,10 +309,40 @@ def backup(con, path) -> int:
             n += len(df)
     out.commit()
     out.close()
+    tmp.replace(path)
     return n
 
 
-def health(con) -> list[str]:
+def save_backup(con) -> None:
+    """Every evening, on the laptop itself (the PC's own copies only happen when the PC is on). Keeps 30."""
+    from .config import ROOT
+    folder = ROOT / "data" / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    backup(con, folder / f"daily-{date.today().isoformat()}.sqlite")
+    for old in sorted(folder.glob("daily-*.sqlite"))[:-30]:
+        old.unlink()
+
+
+def _dashboard_problem(con, cfg) -> str | None:
+    """Opens the dashboard as a visitor would: here, and through the internet link."""
+    import requests
+    from . import web
+    port = (cfg or {}).get("agents", {}).get("web_port")
+    if not port:
+        return None
+    link = con.execute("SELECT value FROM bot_state WHERE key='dashboard_link'").fetchone()
+    for name, url in [("at home", f"http://127.0.0.1:{port}/api")] + ([(
+            "from the internet", link[0].split("/?")[0] + "/api?k=" + web.key(con))] if link else []):
+        try:
+            r = requests.get(url, timeout=30)
+            if r.status_code != 200 or "trades" not in r.json():
+                return f"the dashboard doesn't work {name} (answer {r.status_code})"
+        except Exception as e:
+            return f"the dashboard doesn't open {name} ({type(e).__name__})"
+    return None
+
+
+def health(con, cfg: dict | None = None) -> list[str]:
     """Run ON THE SERVER: what looks wrong with the bot right now (empty list = all fine)."""
     from .intraday import IST
     now = pd.Timestamp.now(tz=IST)
@@ -289,6 +352,20 @@ def health(con) -> list[str]:
     hb = g("heartbeat")
     if not hb or pd.Timestamp(hb) < now - pd.Timedelta(minutes=20):
         bad.append(f"the bot's main loop is not running (last sign of life: {hb or 'never'})")
+    for x in [_dashboard_problem(con, cfg)]:
+        if x:
+            bad.append(x)
+    from . import agents
+    agents.ensure(con)
+    left = con.execute("SELECT day, COUNT(*) FROM agent_trades WHERE mode='live' AND exit IS NULL AND (day < ? OR ?) "
+                       "GROUP BY day", (now.date().isoformat(), now.hour >= 16)).fetchall()
+    bad += [f"{n} agent trade(s) of {d} were never closed" for d, n in left]
+    last_day = (g("agents_last_cycle") or "")[:10]
+    if last_day and (now.hour >= 16 or last_day < now.date().isoformat()) and (g("agents_report") or "") < last_day:
+        bad.append(f"the agents' 3:31 report for {last_day} was not sent")
+    picks = json.loads(g("quant_picks") or "null")
+    if picks and pd.Timestamp(picks["at"]) < pd.Timestamp.now() - pd.Timedelta(days=12):
+        bad.append(f"the quant picks are old (ranked {picks['at'][:10]}): turn the PC on in the evening")
     done = g("daily_done")
     if now.weekday() < 5 and now.hour >= 20 and (not done or done < (now - pd.Timedelta(days=4)).date().isoformat()):
         bad.append(f"no evening update since {done}")
@@ -379,7 +456,7 @@ if __name__ == "__main__":  # run ON THE SERVER by push(): "age" or "receive" (p
     elif sys.argv[1] == "receive":
         print(_receive(_con))
     elif sys.argv[1] == "health":
-        print(json.dumps(health(_con)))
+        print(json.dumps(health(_con, load_config())))
     elif sys.argv[1] == "backup":
         from .config import ROOT
         print(backup(_con, ROOT / "data" / "backup.sqlite"))

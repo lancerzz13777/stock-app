@@ -178,12 +178,12 @@ def queue_buy(con, cfg, symbol, amount, mode="day", stop=None, target=None, qty=
     quote = live_prices([symbol]).get(symbol)  # also checks the symbol exists
     if not quote:
         raise WalletError(f"Couldn't find {symbol}. Check the NSE symbol (e.g. SBIN, RELIANCE, TCS).")
+    lev = cfg["intraday"]["leverage"] if mode == "day" else 1
     if qty:
-        lev = cfg["intraday"]["leverage"] if mode == "day" else 1
         amount = round(qty * quote[0] * 1.05 / lev, 2)
     if amount > cash(con):
         raise WalletError(f"Not enough free cash: need ₹{amount:,.2f}, available ₹{cash(con):,.2f}.")
-    if int(amount // (quote[0] * 1.05)) < 1:
+    if amount * lev < quote[0] * 1.05 - 0.01:
         raise WalletError(f"₹{amount:,.0f} is too little for even 1 share of {symbol} (last ₹{quote[0]:,.2f}).")
     cur = con.execute(
         "INSERT INTO wallet_positions (opened_at, symbol, side, qty, entry, locked, stop, target, status, mode) "

@@ -48,9 +48,17 @@ def _t(s: str) -> dtime:
 
 
 # ---------------------------------------------------------------- data
+_liquid: dict = {}
+
+
 def liquid_universe(con, cfg: dict) -> list[str]:
-    """The most traded stocks (by 20-day average turnover) - day trading needs heavy volume."""
+    """The most traded stocks (by 20-day average turnover) - day trading needs heavy volume.
+    Remembered until new closes arrive: working it out reads the whole price table (6+ s on the laptop's disk)."""
     ic = cfg["intraday"]
+    key = (cfg["data"]["db_path"], ic["universe_size"], ic["min_price"],
+           con.execute("SELECT MAX(date) FROM prices WHERE symbol='^NSEI'").fetchone()[0])
+    if key[3] and key in _liquid:
+        return list(_liquid[key])
     df = pd.read_sql_query(
         "SELECT symbol, date, close, volume FROM prices WHERE date >= date('now', '-45 days') "
         "AND symbol NOT LIKE '^%'", con)
@@ -60,7 +68,10 @@ def liquid_universe(con, cfg: dict) -> list[str]:
     g = df.sort_values("date").groupby("symbol").agg(turnover=("turnover", lambda x: x.tail(20).mean()),
                                                      close=("close", "last"))
     g = g[g["close"] >= ic["min_price"]]
-    return list(g.sort_values("turnover", ascending=False).head(ic["universe_size"]).index)
+    out = list(g.sort_values("turnover", ascending=False).head(ic["universe_size"]).index)
+    _liquid.clear()
+    _liquid[key] = out
+    return list(out)
 
 
 def fetch_bars(symbols: list[str], cfg: dict, period: str) -> dict[str, pd.DataFrame]:
@@ -97,11 +108,12 @@ def save_bars(con, data: dict[str, pd.DataFrame]) -> None:
     con.commit()
 
 
-def load_bars(con, symbols: list[str] | None = None) -> dict[str, pd.DataFrame]:
+def load_bars(con, symbols: list[str], since: str = "") -> dict[str, pd.DataFrame]:
+    """Stored candles of these stocks from day `since` on. Only what is asked for: the table grows every day and
+    the laptop server has little memory."""
     ensure(con)
-    df = pd.read_sql_query("SELECT * FROM intraday_bars ORDER BY symbol, ts", con)
-    if symbols is not None:
-        df = df[df["symbol"].isin(symbols)]
+    df = pd.read_sql_query(f"SELECT * FROM intraday_bars WHERE symbol IN ({', '.join('?' * len(symbols))}) AND ts >= ? "
+                           "ORDER BY symbol, ts", con, params=(*symbols, since))
     out = {}
     for s, g in df.groupby("symbol"):
         g = g.drop(columns="symbol")
@@ -219,7 +231,8 @@ def backtest(con, cfg: dict, refresh: bool = True, progress=None) -> dict:
         raise RuntimeError("No daily data yet - run an update first.")
     if refresh:
         save_bars(con, fetch_bars(symbols, cfg, period=f"{ic['backtest_days']}d"))
-    bars = load_bars(con, symbols)
+    since = (pd.Timestamp.now() - pd.Timedelta(days=130)).date().isoformat()
+    bars = load_bars(con, symbols, since=since)
 
     candidates = []
     for s, df in bars.items():
@@ -370,7 +383,7 @@ def paper_resolve(con, cfg: dict) -> list[str]:
     from . import live
     syms = sorted({r[2] for r in rows})
     save_bars(con, live.candles(syms, cfg, days=5))
-    bars = load_bars(con, syms)
+    bars = load_bars(con, syms, since=min(r[1] for r in rows))
     events = []
     for pid, day, sym, sig_time in rows:
         df = bars.get(sym)

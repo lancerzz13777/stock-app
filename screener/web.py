@@ -10,7 +10,9 @@ import hmac
 import json
 import secrets
 import math
+import sqlite3
 import time
+import traceback
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,7 +38,6 @@ def _clean(x):
 
 def data(con, day: str | None = None, cfg: dict | None = None) -> dict:
     from .bot import market_is_open
-    agents.ensure(con)
     now = datetime.now(IST)
     days = [r[0] for r in con.execute("SELECT DISTINCT day FROM agent_trades WHERE mode='live' ORDER BY day DESC")]
     day = day if day in days else (days[0] if days else now.date().isoformat())
@@ -47,11 +48,12 @@ def data(con, day: str | None = None, cfg: dict | None = None) -> dict:
         f"SELECT {', '.join(cols)} FROM agent_trades WHERE mode='live' AND day=? ORDER BY entry_time, agent", (day,))]
     daily = [dict(zip(("day", "agent", "pnl", "trades"), r)) for r in con.execute(
         "SELECT day, agent, SUM(pnl), COUNT(*) FROM agent_trades WHERE mode='live' AND pnl IS NOT NULL "
-        "GROUP BY day, agent ORDER BY day")]
+        "AND day >= ? GROUP BY day, agent ORDER BY day", (agents.RECORD_FROM,))]
     board = lambda mode, d=None: agents.leaderboard(con, mode, d).to_dict("records")
     return _clean({
         "now": now.isoformat(timespec="seconds"), "market_open": market_is_open(now) and now.weekday() < 5,
         "last_cycle": get_state(con, "agents_last_cycle"), "day": day, "days": days, "cap": sum(a.cap for a in agents.AGENTS),
+        "record_from": agents.RECORD_FROM,
         "names": {a.key: a.name for a in agents.AGENTS + agents.RETIRED},
         "agents": [{"key": a.key, "name": a.name, "idea": a.idea, "tested": a.tested, "per_trade": a.per_trade,
                     "max_trades": a.max_trades, "cap": a.cap} for a in agents.AGENTS],
@@ -93,19 +95,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403, "Open the dashboard from the link the bot sent on Telegram (/dashboard)")
             return
         if u.path == "/api":
-            for attempt in range(3):  # the bot's busiest minutes (3 PM, 3:31 report) can briefly refuse a new connection
-                try:
-                    con = connect(self.server.db_path)
-                    break
-                except Exception:
-                    if attempt == 2:
-                        self.send_error(503, "Database busy, the page retries in 30 seconds")
-                        return
-                    time.sleep(1)
+            day = parse_qs(u.query).get("day", [None])[0]
             try:
-                body = json.dumps(data(con, parse_qs(u.query).get("day", [None])[0], self.server.cfg)).encode()
-            finally:
-                con.close()
+                body = self.server.answer(day)
+            except Exception as e:
+                from .bot import log
+                log(f"Dashboard: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+                self.send_error(503, "Couldn't read the data, the page retries in 30 seconds")
+                return
             self._send(body, "application/json")
         elif u.path in ("/", "/index.html"):
             self._send(PAGE.read_bytes(), "text/html; charset=utf-8")
@@ -120,16 +117,37 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", f"k={self.server.key}; Max-Age=31536000; Path=/; HttpOnly; Secure; SameSite=Lax")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the visitor closed the page before the answer arrived
 
     def log_message(self, *a):  # quiet: the bot's log is for trading events
         pass
 
 
 def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8050) -> None:
+    con = connect(cfg["data"]["db_path"])
+    agents.ensure(con)
+    fund.ensure(con)
+    ThreadingHTTPServer.daemon_threads = True
     srv = ThreadingHTTPServer((host, port), Handler)
-    srv.db_path, srv.cfg = cfg["data"]["db_path"], cfg
-    con = connect(srv.db_path)
     srv.key = key(con)
     con.close()
+    recent: dict = {}
+
+    def answer(day):
+        """The page's data as JSON, read-only; asked again within 10 seconds (several tabs), the same answer is sent."""
+        if day in recent and time.time() - recent[day][0] < 10:
+            return recent[day][1]
+        c = sqlite3.connect(Path(cfg["data"]["db_path"]).as_uri() + "?mode=ro", uri=True, timeout=20)
+        try:
+            body = json.dumps(data(c, day, cfg)).encode()
+        finally:
+            c.close()
+        if len(recent) > 50:
+            recent.clear()
+        recent[day] = (time.time(), body)
+        return body
+    srv.answer = answer
     srv.serve_forever()

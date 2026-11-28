@@ -8,7 +8,10 @@ shortcut: quick tunnels have no uptime promise; a free named tunnel or Tailscale
 import re
 import shutil
 import subprocess
+import threading
 import time
+
+import requests
 
 from .config import ROOT
 
@@ -18,6 +21,28 @@ URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 def program() -> str | None:
     local = ROOT / "bin" / "cloudflared"
     return str(local) if local.exists() else shutil.which("cloudflared")
+
+
+def watch(p, url: str, log, every: int = 300, tries: int = 3) -> None:
+    """Ends the tunnel program once its public address stopped answering `tries` times in a row while the internet
+    works, so run() opens a new one. Without this a dead tunnel stays dead until the next restart.
+    Any answer below 500 is fine: without the key the dashboard itself answers 403."""
+    failed = 0
+    while p.poll() is None:
+        time.sleep(every)
+        try:
+            requests.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=20)
+        except requests.RequestException:
+            continue  # the internet is down: not the tunnel's fault
+        try:
+            ok = requests.get(url, timeout=30).status_code < 500
+        except requests.RequestException:
+            ok = False
+        failed = 0 if ok else failed + 1
+        if failed >= tries:
+            log("Dashboard tunnel stopped answering; opening a new one")
+            p.terminate()
+            return
 
 
 def run(port: int, on_url, log) -> None:
@@ -34,7 +59,11 @@ def run(port: int, on_url, log) -> None:
             m = URL.search(line)
             if m and not sent:
                 sent = True
-                on_url(m.group(0))
+                try:
+                    on_url(m.group(0))
+                except Exception as e:  # the pipe must keep being read, or the tunnel program stalls
+                    log(f"Dashboard link not saved: {type(e).__name__}: {e}")
+                threading.Thread(target=watch, args=(p, m.group(0), log), daemon=True).start()
         p.wait()
         log(f"Dashboard tunnel stopped (code {p.returncode}); restarting in 60 s")
         time.sleep(60)

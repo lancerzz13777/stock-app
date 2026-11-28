@@ -100,6 +100,21 @@
 - Fix: a recorded trade is never deleted, a closed trade is final, and a new trade counts only if it's on a candle newer than the last cycle saw. A cycle with stale prices for more than 30% of stocks is skipped. Anything still open after 3:15 is closed at the 3:15 price. The log now keeps whole messages (it cut them at 300 characters).
 - Restored from the bot's own messages: Breakout Bot's 6 trades on 25–26 Nov (−₹676.34; MUTHOOTFIN left out as hindsight). Quant Bot's trades on those days can't be rebuilt honestly and aren't counted. Its announced sells were −₹31.04 (25 Nov) and −₹29.97 and −₹15.00, plus one unknown (26 Nov).
 
+## Full audit (29 Nov 2026)
+Corrections to what was written before (the 27 Nov section above and commit d48514b are partly wrong):
+- What emptied 25–26 Nov was never proven. Deleting and rewriting the day on every cycle made it possible; the internet drop is only a guess.
+- The restore from the bot's messages was incomplete: the log cut messages at 300 characters. 3 of 4 announced Breakout trades (25 Nov) and 3 of 7 (26 Nov) were put back, so the −₹676.34 isn't a real total. The backup meant to be taken before that write failed (wrong file name).
+- Agent profit and loss for 20–27 Nov is unreliable on every day. Nothing was deleted: `RECORD_FROM` in `agents.py` leaves those days out of totals and lessons. Setting it back undoes that.
+- "₹10,000 a trade" for Breakout Bot was not true: lessons could raise it (up to ₹13,930 happened). Now it is a limit.
+- +₹810 was measured on the days the rules were chosen on; it isn't evidence of an edge.
+
+What was wrong, and the fix:
+- Dashboard "Loading": every visit read all 4 million price rows (28–50 s on the laptop's disk). Now only the held stocks are looked up. It also reads without waiting for the bot's writes, answers errors instead of hanging up, explains an old link, and a dead tunnel is noticed and reopened.
+- Agents carry on from the recorded trades instead of replaying the day. Stops are saved, a buy needs a candle at most 20 minutes old, and each step is saved whole or not at all. Unfinished trades are settled on real candles, never on a made-up price.
+- One late quote at 9:26 could switch trading off for the whole day; one failed evening step could skip the fund; a failed Telegram send lost the message; the 3:31 report was marked done before it was sent. All fixed and tested.
+- Other fixes: splits in the fund, database locks during NSE downloads, the Gemini and dashboard keys in logs, nightly backups on the laptop, and health checks for the dashboard, unclosed trades, missing reports and old picks.
+- The learned or equal mix in the quant engine was picked by its unseen-years result (peeking). It is now picked on the choosing years, so the backtest figures stored before 29 Nov are slightly flattering and the next ranking can differ.
+
 ## Roadmap
 
 | Phase | What | Status |

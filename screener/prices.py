@@ -49,7 +49,8 @@ def nse_day(day: date) -> pd.DataFrame | None:
             out.loc[len(out)] = [NIFTY_SYMBOL, *(float(n[c]) for c in ("Open Index Value", "High Index Value",
                                  "Low Index Value", "Closing Index Value")), 0.0, float("nan")]
     out.insert(1, "date", day.isoformat())
-    _nse_days[day] = out
+    if NIFTY_SYMBOL in set(out["symbol"]):  # the index file can come later: ask again until it is there
+        _nse_days[day] = out
     return out
 
 
@@ -84,7 +85,7 @@ def fill_from_nse(con, symbols: list[str], days: int | None = None) -> tuple[int
         before = df
         con.executemany("INSERT OR REPLACE INTO prices VALUES (?, ?, ?, ?, ?, ?, ?)",
                         rows.drop(columns="prev").itertuples(index=False, name=None))
-    con.commit()
+        con.commit()  # per day: never hold the database while downloading the next one
     return found, adjusted
 
 

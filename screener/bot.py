@@ -13,6 +13,7 @@ It never buys or sells anything.
 """
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -42,10 +43,10 @@ SLOW_COMMANDS = {"/lab", "/day", "/picks", "/dips", "/top", "/plan", "/check", "
 
 
 def log(text: str) -> None:
-    line = f"[{datetime.now(IST):%Y-%m-%d %H:%M:%S}] {text}"
+    line = f"[{datetime.now(IST):%Y-%m-%d %H:%M:%S}] {re.sub(r'([?&]k=)[^&\s]+', r'\1***', text)}"  # never log the key
     # A public GitHub repo's run logs can be read by anyone: keep your chats and wallet out of them
     if not (os.environ.get("BOT_PUBLIC_LOGS") and text.startswith(("YOU>", "BOT>"))):
-        print(line)
+        print(line, flush=True)  # or systemd's journal shows it hours late
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -69,6 +70,7 @@ class Bot:
         self._running: dict = {}
         self.run_once = False                       # True in tick(): everything runs right here, one by one
         self.job_failed = False
+        self.outbox: list = []                      # messages Telegram couldn't take (internet drop): sent again later
         con.executescript(STATE)
         paper._ensure(con)
         news._ensure(con)
@@ -76,6 +78,8 @@ class Bot:
         self.last_dt_scan = None
         self.last_heartbeat = None
         self.last_agents = None
+        self.last_report = None
+        self.last_outbox = None
         self.last_wallet_check = None
         wallet.ensure(con, cfg)
         intraday.ensure(con)
@@ -102,6 +106,7 @@ class Bot:
             try:
                 fn(*args)
             except Exception as e:
+                self.con.rollback()  # don't leave a half-done write holding the database
                 log(f"ERROR in {key}: {type(e).__name__}: {e}\n{traceback.format_exc()}")
                 if key.startswith("/"):
                     self.say(f"⚠️ Something went wrong: {type(e).__name__}: {str(e)[:150]}")
@@ -127,7 +132,16 @@ class Bot:
 
     def say(self, text, buttons=None, menu=False, rich=False):
         log("BOT> " + text.replace("\n", " | ")[:3000])  # whole messages: the log is the backup record of trades
-        telegram.send(text, buttons=buttons, menu=menu, rich=rich)
+        if not telegram.send(text, buttons=buttons, menu=menu, rich=rich) and telegram.configured():
+            self.outbox = (self.outbox + [(text, buttons, menu, rich)])[-50:]
+
+    def send_waiting(self):
+        """Sends what an internet drop held back, oldest first."""
+        waiting, self.outbox = self.outbox, []
+        for i, (text, buttons, menu, rich) in enumerate(waiting):
+            if not telegram.send(text, buttons=buttons, menu=menu, rich=rich):
+                self.outbox = waiting[i:] + self.outbox
+                return
 
     def watched_symbols(self) -> set[str]:
         rows = self.con.execute("SELECT symbol FROM paper_trades WHERE status IN ('pending','open')").fetchall()
@@ -160,7 +174,8 @@ class Bot:
     def cmd_dashboard(self):
         link = self.state_get("dashboard_link")
         port = self.cfg.get("agents", {}).get("web_port")
-        self.say(f"🌐 Dashboard: {link}\nAt home also: http://192.168.1.9:{port}" if link else
+        self.say(f"🌐 Dashboard: {link}\nAt home also: http://192.168.1.9:{port}\nOlder links stop working after a "
+                 "restart: tap 🌐 Dashboard any time for the current one." if link else
                  f"🏠 Dashboard (home Wi-Fi only): http://192.168.1.9:{port}\nTo open it from anywhere, see README → Dashboard from anywhere.")
 
     def handle(self, text: str):
@@ -565,18 +580,20 @@ class Bot:
             log(f"Evening update: Nifty close for {today} not in yet (last {latest}) - retrying later")
             return
         self.state_set("daily_done", today)
-        events = paper.update(self.con, self.cfg) + intraday.paper_resolve(self.con, self.cfg)
         import pandas as pd
         d = pd.Timestamp(today)
         review = d == d + pd.offsets.BMonthEnd(0)
         self.say("🌆 <b>EVENING REPORT</b> · " + d.strftime("%a %d %b"), rich=True)
-        self.refresh_strategies(review)
-        self.cmd_picks(review=review and self.first_time(f"review:{today}"))
-        res = dips.best_dips(self.con, self.cfg)
-        if res["best"]:
-            self.cmd_dips()
-        if events:
-            self.say("📒 <b>Paper trades today</b>\n" + "\n".join(tgfmt.esc(e) for e in events), rich=True)
+        # each step on its own: one that fails must not take the others (above all the fund) with it
+        self._job("paper fund", lambda: self._evening_fund(today))
+        self._job("backup", lambda: fund.save_backup(self.con))
+        self._job("paper trades", self._evening_paper)
+        self._job("strategies", lambda: self.refresh_strategies(review))
+        self._job("picks", lambda: self.cmd_picks(review=review and self.first_time(f"review:{today}")))
+        self._job("dips", lambda: self.cmd_dips() if dips.best_dips(self.con, self.cfg)["best"] else None)
+        self._job("health", self._evening_health)
+
+    def _evening_fund(self, today):
         fund_msg = fund.evening(self.con, self.cfg, today)  # values the paper fund (and re-balances when due)
         if fund_msg:
             self.say(fund_msg, rich=True)
@@ -586,6 +603,16 @@ class Bot:
             if card:
                 self.say(card, rich=True)
                 self.state_set("scorecard_sent", today)
+
+    def _evening_paper(self):
+        events = paper.update(self.con, self.cfg) + intraday.paper_resolve(self.con, self.cfg)
+        if events:
+            self.say("📒 <b>Paper trades today</b>\n" + "\n".join(tgfmt.esc(e) for e in events), rich=True)
+
+    def _evening_health(self):
+        bad = fund.health(self.con, self.cfg)
+        if bad:
+            self.say("🚨 <b>Stock bot needs a look</b>\n" + "\n".join(f"• {tgfmt.esc(x)}" for x in bad), rich=True)
 
     # --- keeping the strategies up to date --------------------------------
     @staticmethod
@@ -650,8 +677,9 @@ class Bot:
         if not market_is_open(now):
             return False
         day = now.date().isoformat()
-        if day in self._trading_day:
-            return self._trading_day[day]
+        known, at = self._trading_day.get(day, (None, None))
+        if known or (known is False and now - at < timedelta(minutes=5)):  # "holiday" is asked again: prices can be late
+            return known
         if now.time() < dtime(9, 25):
             return True  # too early to tell; the wallet itself waits for today's prices
         try:
@@ -660,8 +688,8 @@ class Bot:
             log(f"Holiday check failed ({e}) - assuming the market is open")
             return True
         ok = any(wallet.is_fresh(v, now) for v in q.values())
-        self._trading_day[day] = ok
-        if not ok:
+        self._trading_day[day] = (ok, now)
+        if not ok and known is None:
             log(f"No prices from today ({day}) - market holiday, scans paused")
         return ok
 
@@ -689,6 +717,7 @@ class Bot:
             return True
         except Exception as e:
             self.job_failed = True
+            self.con.rollback()  # don't leave a half-done write holding the database
             log(f"ERROR in {name}: {type(e).__name__}: {e}\n{traceback.format_exc()}")
             return False
 
@@ -813,13 +842,18 @@ class Bot:
                 if scans and now >= candle + timedelta(seconds=20) and self.last_dt_scan != candle:
                     if self._submit(self.jobs, "dt_scan", self.dt_scan):
                         self.last_dt_scan = candle
-                if self.cfg.get("agents", {}).get("enabled") and scans and now >= candle + timedelta(seconds=20)                         and self.last_agents != candle and now.time() <= MARKET_CLOSE:
+                if self.cfg.get("agents", {}).get("enabled") and scans and now >= candle + timedelta(seconds=20) \
+                        and self.last_agents != candle and now.time() <= MARKET_CLOSE:
                     if self._submit(self.jobs, "agents", self.agents_cycle):  # after the day-trade scan
                         self.last_agents = candle
                 if (self.cfg.get("agents", {}).get("enabled") and now.time() >= dtime(15, 31)
-                        and self.state_get("agents_report") != now.date().isoformat()):
+                        and self.state_get("agents_report") != now.date().isoformat()
+                        and self._due(self.last_report, 5, now)):  # marks itself done only once it is out
                     if self._submit(self.jobs, "agents_report", self.agents_report):
-                        self.state_set("agents_report", now.date().isoformat())
+                        self.last_report = now
+                if self.outbox and self._due(self.last_outbox, 2, now):
+                    self.last_outbox = now
+                    self.send_waiting()
                 if dtime(15, 10) <= now.time() <= MARKET_CLOSE and self.trading_today(now):
                     self._submit(self.fast, "square_off", self.square_off_reminder)
                 if scans and self._due(self.last_dip_scan, a["dip_scan_minutes"], now):
@@ -852,19 +886,19 @@ class Bot:
             self.say("\n\n".join(msgs), rich=True)
 
     def agents_report(self):
-        day = datetime.now(IST).date().isoformat()
-        agents.quant_picks(self.con, self.cfg)  # weekly refresh after the market, never during a scan
-        agents.ensure(self.con)
-        last_bt = self.state_get("agents_backtest_at")
-        if not last_bt or datetime.fromisoformat(last_bt) < datetime.now(IST) - timedelta(days=7):
-            agents.backtest(self.con, self.cfg)  # weekly, for the dashboard's backtest table
-            self.state_set("agents_backtest_at", datetime.now(IST).isoformat())
-        if not self.con.execute("SELECT 1 FROM agent_trades WHERE mode='live' AND day=?", (day,)).fetchone():
+        now = datetime.now(IST)
+        text = agents.report(self.con, self.cfg, now)
+        if text is None:
+            log("Agents: a trade can't be settled yet (no candles) - the report waits")
             return
-        self.agents_cycle()  # final replay: every trade is now closed at 3:15
-        nxt = (datetime.now(IST) + timedelta(days=1)).date().isoformat()  # lessons start tomorrow; today stays as traded
-        agents.set_state(self.con, "agents_lessons", json.dumps(agents.learn(self.con, nxt)))
-        self.say(agents.board_text(self.con, day), rich=True)
+        if text:
+            self.say(text, rich=True)
+        self.state_set("agents_report", now.date().isoformat())
+        last_bt = self.state_get("agents_backtest_at")  # after the report: a slow or failed backtest can't stop it
+        if not last_bt or datetime.fromisoformat(last_bt) < now - timedelta(days=7):
+            agents.backtest(self.con, self.cfg)  # weekly, for the dashboard's backtest table
+            self.state_set("agents_backtest_at", now.isoformat())
+        agents.quant_picks(self.con, self.cfg)  # weekly refresh (on the PC) after the market, never during a scan
 
     @staticmethod
     def _due(last, minutes, now) -> bool:

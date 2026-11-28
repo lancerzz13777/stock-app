@@ -4,8 +4,9 @@ Each agent watches the 100 most-traded NSE stocks on 5-minute candles and follow
 It buys only with its own day's money (no leverage, never more), uses a stop-loss on every trade
 and closes everything by 3:15 PM. The next day starts again from the same amount. P&L is after intraday charges.
 
-The same code runs on past candles (a backtest) and on live candles (the day's trading). An agent
-only ever sees candles that have closed, so a restart just replays the day so far and nothing is lost.
+The same code runs on past candles (a backtest) and on live candles (the day's trading). Live, every trade is
+saved the moment it is made, with its stop and target; each cycle carries on from the saved trades and may buy
+only on candles it has not seen before, so a restart, an internet drop or revised candles can't rewrite the day.
 Paper only: nothing here can place a real order.
 """
 import json
@@ -22,6 +23,8 @@ from .intraday import IST
 
 SLIPPAGE = 0.0005       # 0.05%: we pay a little worse than the candle close on every fill
 SQUARE_OFF = dtime(15, 15)
+RECORD_FROM = "2026-11-30"  # live trades before this day were recorded unreliably: shown, but not counted or learned from
+MAX_AGE = timedelta(minutes=20)  # Yahoo can lag: a buy on an older candle would be at a price no one could still get
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agent_trades (
@@ -51,11 +54,11 @@ AGENTS = [  # trading now
     Agent("quant", "Quant Bot", "At 9:30 buys the quant engine's top picks that trade above VWAP; stop 1.5%, out by 3:15",
           "quant score tested monthly, not intraday", 2500, 4, dtime(9, 30), dtime(10, 0)),
 ]
-RETIRED = [  # 24 Nov 2026: lost money in their own ~80-day backtests; kept so their past trades still show
+RETIRED = [  # 23 Nov 2026: lost money in their own ~80-day backtests; kept so their past trades still show
     Agent("bounce", "Bounce Bot", "Buys a stock down 2%+ today and 1% under VWAP when a strong green candle appears; "
-          "target = back to VWAP", "retired 24 Nov 2026: lost in its backtest", 3300, 3, dtime(10, 0), dtime(14, 0)),
+          "target = back to VWAP", "retired 23 Nov 2026: lost in its backtest", 3300, 3, dtime(10, 0), dtime(14, 0)),
     Agent("rider", "Trend Rider", "Buys a stock up 1.5-6% making new day highs on strong volume; "
-          "trailing stop 1% below its best price", "retired 24 Nov 2026: lost in its backtest", 3300, 3, dtime(10, 0), dtime(13, 0)),
+          "trailing stop 1% below its best price", "retired 23 Nov 2026: lost in its backtest", 3300, 3, dtime(10, 0), dtime(13, 0)),
 ]
 BY_KEY = {a.key: a for a in AGENTS + RETIRED}
 
@@ -64,6 +67,9 @@ def ensure(con):
     con.executescript(SCHEMA)
     if "context" not in [r[1] for r in con.execute("PRAGMA table_info(agent_trades)")]:
         con.execute("ALTER TABLE agent_trades ADD COLUMN context TEXT")  # the conditions at entry, for learning
+    for col in ("stop", "target"):  # so an open trade can be carried on after a restart
+        if col not in [r[1] for r in con.execute("PRAGMA table_info(agent_trades)")]:
+            con.execute(f"ALTER TABLE agent_trades ADD COLUMN {col} REAL")
 
 
 # ---------------------------------------------------------------- learning from losses
@@ -88,12 +94,12 @@ def _t(x: pd.Series) -> float:
 
 
 def learn(con, today: str, lookback_days: int = 90) -> dict:
-    """Lessons per agent from its trades before `today` (live and backtest): trade size, conditions to avoid,
-    and plain-English reasons for its losses."""
+    """Lessons per agent from its trades before `today` (backtest, plus live from RECORD_FROM on): trade size,
+    conditions to avoid, and plain-English reasons for its losses. The size only shrinks: never above its limit."""
     ensure(con)
     since = (pd.Timestamp(today) - pd.Timedelta(days=lookback_days)).date().isoformat()
     df = pd.read_sql_query("SELECT day, agent, reason, pnl, context FROM agent_trades WHERE pnl IS NOT NULL "
-                           "AND day >= ? AND day < ?", con, params=(since, today))
+                           "AND day >= ? AND day < ? AND (mode='backtest' OR day >= ?)", con, params=(since, today, RECORD_FROM))
     out = {"made": today}
     for a in AGENTS:
         g = df[df["agent"] == a.key]
@@ -102,7 +108,7 @@ def learn(con, today: str, lookback_days: int = 90) -> dict:
         if len(g) < 10:
             les["why"].append(f"Only {len(g)} trades so far: too few to learn from yet (needs 10).")
             continue
-        les["size"] = round(min(1.5, max(0.25, 1 + _t(g["pnl"]) / 4)), 2)  # steady losers shrink to 25%, winners grow to 150%
+        les["size"] = round(min(1.0, max(0.25, 1 + _t(g["pnl"]) / 4)), 2)  # steady losers shrink to 25%
         losers = g[g["pnl"] < 0]
         if len(losers):
             top = losers["reason"].value_counts()
@@ -126,8 +132,6 @@ def learn(con, today: str, lookback_days: int = 90) -> dict:
                                   f"₹{avg:+,.0f} a trade, in older AND newer trades), so it now skips those.")
         if les["size"] < 1:
             les["why"].append(f"Its record is negative overall, so its trade size is cut to {les['size']:.0%}.")
-        elif les["size"] > 1:
-            les["why"].append(f"Its record is positive overall, so its trade size is raised to {les['size']:.0%}.")
     return out
 
 
@@ -148,8 +152,11 @@ def prepare(bars: dict[str, pd.DataFrame], day) -> dict[str, pd.DataFrame]:
         if before.empty or len(today) < 4:
             continue
         today["chg"] = today["close"] / before["close"].iloc[-1] - 1
-        today["or_high"] = today["high"].iloc[:3].max()
-        today["or_low"] = today["low"].iloc[:3].min()
+        first = today[today.index.time < dtime(9, 30)]  # by the clock: a missing candle must not shift the range
+        if first.empty:
+            continue
+        today["or_high"] = first["high"].max()
+        today["or_low"] = first["low"].min()
         today["day_high"] = today["high"].cummax()
         today["day_low"] = today["low"].cummin()
         today["strong"] = today["volume"] >= 1.5 * today["vol_avg"]
@@ -182,14 +189,18 @@ def wants(agent: Agent, r: pd.Series, picks: set) -> dict | None:
     return None
 
 
-def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: dict, lessons: dict | None = None) -> list[dict]:
+def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: dict, lessons: dict | None = None,
+            book: list[dict] = (), can_buy=lambda s, t: True) -> list[dict]:
     """Plays one agent through one day of closed candles. Returns its trades (open ones have exit None).
-    lessons: this agent's {size, avoid} from learn(); None = the plain rules (the backtest uses those)."""
-    size = (lessons or {}).get("size", 1.0)
+    lessons: this agent's {size, avoid} from learn(); None = the plain rules (the backtest uses those).
+    book: trades already made today, carried on from. can_buy(symbol, candle time): which candles may still be bought."""
+    size = min(1.0, (lessons or {}).get("size", 1.0))  # per_trade is a limit
     avoid = {tuple(x) for x in (lessons or {}).get("avoid", [])}
     c = cfg["charges_intraday"]
     times = sorted({t for df in day_bars.values() for t in df.index})
-    cash, open_, done = agent.cap, {}, []
+    open_ = {t["symbol"]: dict(t) for t in book if t["exit"] is None}
+    done = [t for t in book if t["exit"] is not None]
+    cash = agent.cap + sum(t["pnl"] for t in done) - sum(t["qty"] * t["entry"] for t in open_.values())
     rows = {s: df.assign(symbol=s) for s, df in day_bars.items()}
     # share of stocks up on the day at each candle: "the market"
     breadth = pd.DataFrame({s: df["chg"] > 0 for s, df in day_bars.items()}).mean(axis=1) if day_bars else pd.Series(dtype=float)
@@ -204,26 +215,28 @@ def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: di
     for t in times:
         # 1) exits on this candle for positions bought earlier
         for s in list(open_):
-            df = rows[s]
-            if t not in df.index:
+            df = rows.get(s)  # None: no candles for a held stock this time, it waits
+            if df is None or t not in df.index:
                 continue
             b, p = df.loc[t], open_[s]
+            if t.strftime("%H:%M") <= p["entry_time"]:
+                continue
             if t.time() >= SQUARE_OFF:
                 cash += close(s, b["open"], "closed 3:15", t)
             elif b["open"] <= p["stop"]:
                 cash += close(s, b["open"], "stop (gap)", t)
             elif b["low"] <= p["stop"]:
                 cash += close(s, p["stop"], "stop", t)
-            elif p["target"] and b["high"] >= p["target"]:
+            elif p.get("target") and b["high"] >= p["target"]:
                 cash += close(s, p["target"], "target", t)
-            elif p["trail"]:
+            elif p.get("trail"):
                 p["stop"] = max(p["stop"], b["high"] * (1 - p["trail"]))
         # 2) entries on this candle's close
         if not (agent.start <= t.time() <= agent.end) or len(done) + len(open_) >= agent.max_trades:
             continue
         cands = []
         for s, df in rows.items():
-            if s in open_ or t not in df.index or any(d["symbol"] == s for d in done):
+            if s in open_ or t not in df.index or any(d["symbol"] == s for d in done) or not can_buy(s, t):
                 continue
             r = df.loc[t].copy()
             r.name = s
@@ -248,56 +261,88 @@ def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: di
 
 
 # ---------------------------------------------------------------- results
+_COLS = ("day", "agent", "symbol", "qty", "entry", "entry_time", "exit", "exit_time", "reason", "pnl", "mode", "context",
+         "stop", "target")
+
+
+def _insert(con, day: str, agent: str, trades: list[dict], mode: str) -> None:
+    con.executemany(f"INSERT OR REPLACE INTO agent_trades ({', '.join(_COLS)}) VALUES ({', '.join('?' * len(_COLS))})",
+                    [(day, agent, *(t[c] for c in _COLS[2:10]), mode, json.dumps(t.get("context")), t.get("stop"),
+                      t.get("target")) for t in trades])
+
+
 def save(con, day: str, agent: str, trades: list[dict], mode: str) -> None:
+    """Replaces a whole day. For backtests only: live trades are never deleted (see trade_live)."""
     ensure(con)
     con.execute("DELETE FROM agent_trades WHERE day=? AND agent=? AND mode=?", (day, agent, mode))
-    con.executemany("INSERT OR REPLACE INTO agent_trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    [(day, agent, t["symbol"], t["qty"], t["entry"], t["entry_time"], t["exit"], t["exit_time"],
-                      t["reason"], t["pnl"], mode, json.dumps(t.get("context"))) for t in trades])
+    _insert(con, day, agent, trades, mode)
     con.commit()
 
 
-def save_live(con, day: str, agent: str, trades: list[dict], seen: str) -> list[dict]:
-    """Live trades are a record, not a replay: nothing recorded is ever deleted, a closed trade is final, and a
-    NEW trade counts only if it was bought on a candle after `seen` (HH:MM, the newest candle the last cycle saw).
-    One with an older time came from revised candles or from while the bot was down: no one could have made it.
-    Returns the trades that count (to announce)."""
+def book(con, day: str, agent: str) -> list[dict]:
+    """The live trades recorded so far on `day`, as run_day carries them on."""
+    cols = [c for c in _COLS if c not in ("day", "agent", "mode")]
+    rows = [dict(zip(cols, r)) for r in con.execute(
+        f"SELECT {', '.join(cols)} FROM agent_trades WHERE mode='live' AND day=? AND agent=? ORDER BY entry_time",
+        (day, agent))]
+    for t in rows:
+        t["context"] = json.loads(t["context"] or "null")
+        t["stop"] = t["stop"] or 0.0  # rows from before stops were saved: only the 3:15 exit applies
+    return rows
+
+
+def trade_live(con, day: str, a: Agent, today: dict, picks: set, cfg: dict, lessons: dict | None, can_buy) -> list[dict]:
+    """One step of the day: carries on from the recorded trades and records what changed. A recorded trade is never
+    deleted and a closed one is never touched. Returns the trades that opened or closed in this step."""
+    before = book(con, day, a.key)
+    was = {(t["symbol"], t["entry_time"]): t["exit"] for t in before}
+    after = run_day(a, today, picks, cfg, lessons, before, can_buy)
+    changed = [t for t in after if was.get((t["symbol"], t["entry_time"]), "new") != t["exit"]]
+    _insert(con, day, a.key, changed, "live")
+    return changed
+
+
+def settle(con, cfg: dict, now: datetime) -> list[dict]:
+    """After the close: finishes every live trade still open (today's or an earlier day's) on that day's real candles.
+    A trade whose candles can't be had stays open and is tried again; it is never closed at a made-up price.
+    Returns the trades that closed."""
+    from . import live
     ensure(con)
-    have = {(s, t): x for s, t, x in con.execute(
-        "SELECT symbol, entry_time, exit FROM agent_trades WHERE day=? AND agent=? AND mode='live'", (day, agent))}
-    out = []
-    for t in trades:
-        k = (t["symbol"], t["entry_time"])
-        if k in have and have[k] is not None:
-            continue  # already closed: final
-        if k not in have and t["entry_time"] <= seen:
-            continue  # hindsight
-        con.execute("INSERT OR REPLACE INTO agent_trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (day, agent, t["symbol"], t["qty"], t["entry"], t["entry_time"], t["exit"], t["exit_time"],
-                     t["reason"], t["pnl"], "live", json.dumps(t.get("context"))))
-        out.append(t)
+    naive = now.replace(tzinfo=None)
+    ends = naive.date().isoformat() if naive.time() >= dtime(15, 30) else (naive.date() - timedelta(days=1)).isoformat()
+    todo = con.execute("SELECT DISTINCT day, agent FROM agent_trades WHERE mode='live' AND exit IS NULL AND day <= ?",
+                       (ends,)).fetchall()
+    if not todo:
+        return []
+    symbols = sorted({r[0] for r in con.execute("SELECT symbol FROM agent_trades WHERE mode='live' AND exit IS NULL")})
+    try:
+        intraday.save_bars(con, live.candles(symbols, cfg, days=5))
+    except Exception as e:
+        ui.warn(f"Agents: no fresh candles to settle with ({type(e).__name__}); using the stored ones")
+    bars, out = intraday.load_bars(con, symbols, since=min(d for d, _ in todo)), []
+    for day, key in todo:
+        today = {s: df[df.index.date == pd.Timestamp(day).date()] for s, df in bars.items()}
+        today = {s: df.assign(chg=0.0) for s, df in today.items() if len(df) and df.index[-1].time() >= dtime(15, 10)}
+        before = book(con, day, key)
+        for t in run_day(BY_KEY[key], today, set(), cfg, None, before, lambda s, at: False):
+            if t["symbol"] not in today or all(b["exit"] is not None for b in before if b["symbol"] == t["symbol"]):
+                continue
+            if t["exit"] is None:  # no candle from 3:15 on: out at the last price before it
+                last = today[t["symbol"]].iloc[-1]["close"] * (1 - SLIPPAGE)
+                t = {**t, "exit": round(last, 2), "exit_time": "15:15", "reason": "closed 3:15",
+                     "pnl": round(intraday.pnl("LONG", t["entry"], last, t["qty"], cfg["charges_intraday"]), 2)}
+            _insert(con, day, key, [t], "live")
+            out.append({**t, "agent": key, "day": day})
     con.commit()
     return out
 
 
-def close_leftovers(con, day: str, agent: str, today: dict, cfg: dict) -> None:
-    """After 3:15, a recorded trade still open (the replay lost track of it) is closed at the 3:15 price."""
-    for s, qty, entry in con.execute("SELECT symbol, qty, entry FROM agent_trades WHERE day=? AND agent=? "
-                                     "AND mode='live' AND exit IS NULL", (day, agent)).fetchall():
-        df = today.get(s)
-        at = df[df.index.time >= SQUARE_OFF] if df is not None else None
-        price = (at["open"].iloc[0] if at is not None and len(at) else
-                 df["close"].iloc[-1] if df is not None and len(df) else entry) * (1 - SLIPPAGE)
-        pnl = intraday.pnl("LONG", entry, price, qty, cfg["charges_intraday"])
-        con.execute("UPDATE agent_trades SET exit=?, exit_time='15:15', reason='closed 3:15', pnl=? WHERE day=? AND "
-                    "agent=? AND mode='live' AND symbol=? AND exit IS NULL", (round(price, 2), round(pnl, 2), day, agent, s))
-    con.commit()
-
-
 def leaderboard(con, mode: str, day: str | None = None) -> pd.DataFrame:
+    """day=None: every day (live: every day from RECORD_FROM, the older records can't be trusted)."""
     ensure(con)
-    q = "SELECT * FROM agent_trades WHERE mode=? AND pnl IS NOT NULL" + (" AND day=?" if day else "")
-    df = pd.read_sql_query(q, con, params=(mode, day) if day else (mode,))
+    since = RECORD_FROM if mode == "live" else ""
+    q = "SELECT * FROM agent_trades WHERE mode=? AND pnl IS NOT NULL AND " + ("day=?" if day else "day>=?")
+    df = pd.read_sql_query(q, con, params=(mode, day or since))
     rows = []
     for a in AGENTS + [r for r in RETIRED if (df["agent"] == r.key).any()]:
         g = df[df["agent"] == a.key]
@@ -317,7 +362,8 @@ def backtest(con, cfg: dict, refresh: bool = True) -> pd.DataFrame:
     if refresh:
         with ui.console.status("[cyan]Downloading ~60 days of 5-minute candles (free, Yahoo)..."):
             intraday.save_bars(con, intraday.fetch_bars(symbols, cfg, period=f"{cfg['intraday']['backtest_days']}d"))
-    bars = intraday.load_bars(con, symbols)
+    since = (pd.Timestamp.now() - pd.Timedelta(days=130)).date().isoformat()  # ~85 trading days; the table keeps growing
+    bars = intraday.load_bars(con, symbols, since=since)
     days = sorted({d for df in bars.values() for d in df.index.date})
     ensure(con)
     con.execute("DELETE FROM agent_trades WHERE mode='backtest'")
@@ -334,7 +380,7 @@ def backtest(con, cfg: dict, refresh: bool = True) -> pd.DataFrame:
 # ---------------------------------------------------------------- live (paper) trading
 def _msg_trade(a: Agent, t: dict, opened: bool) -> str:
     if opened:
-        tgt = f", target ₹{t['target']:,.2f}" if t["target"] else (", trailing stop" if t["trail"] else "")
+        tgt = f", target ₹{t['target']:,.2f}" if t.get("target") else ""
         return (f"🤖 <b>{a.name}</b> bought {t['qty']} <b>{t['symbol']}</b> @ ₹{t['entry']:,.2f} ({t['entry_time']}) "
                 f"- stop ₹{t['stop']:,.2f}{tgt}")
     icon = "✅" if t["pnl"] > 0 else "❌"
@@ -350,7 +396,7 @@ def board_text(con, day: str) -> str:
                      + (f", {r.win_rate:.0f}% won)" if r.trades else ")"))
     tot = leaderboard(con, "live")
     if tot["days"].max() > 1:
-        lines.append("\nAll days so far: " + ", ".join(f"{r.agent} ₹{r.pnl:+,.0f}" for r in tot.itertuples()))
+        lines.append(f"\nAll days since {RECORD_FROM}: " + ", ".join(f"{r.agent} ₹{r.pnl:+,.0f}" for r in tot.itertuples()))
     q = json.loads(get_state(con, "agents_lessons") or "null")
     if q:
         lines.append("\n🧠 <b>What they learned</b> (used from the next trading day)")
@@ -360,41 +406,59 @@ def board_text(con, day: str) -> str:
 
 
 def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
-    """Replays today so far for every agent on the latest closed candles; returns messages for new events."""
+    """Carries every agent on to the latest closed candles; returns messages for what was bought and sold."""
     from . import live
+    ensure(con)
     symbols = sorted(set(intraday.liquid_universe(con, cfg)) | picks)
-    data = live.candles(symbols, cfg, days=2)
-    naive = now.replace(tzinfo=None)
+    naive, day = now.replace(tzinfo=None), now.date().isoformat()
+    open_syms = {r[0] for r in con.execute("SELECT symbol FROM agent_trades WHERE mode='live' AND day=? AND exit IS NULL",
+                                           (day,))}
+    data = live.candles(sorted(set(symbols) | open_syms), cfg, days=2)
     data = {s: df[df.index + pd.Timedelta(minutes=5) <= naive] for s, df in data.items()}  # closed candles only
     today = prepare(data, now.date())
-    # broken or stale prices (internet drop, Yahoo hiccup) would replay a different day: skip this cycle
+    # an internet drop or a Yahoo hiccup: do nothing now, the next cycle carries on
     upto = min(naive, naive.replace(hour=15, minute=30, second=0, microsecond=0)) - timedelta(minutes=15)
     fresh = sum(1 for df in today.values() if df.index[-1] >= upto)
-    if not today or fresh < 0.7 * len(symbols):
-        ui.warn(f"Agents: prices for only {fresh} of {len(symbols)} stocks are up to date - cycle skipped")
+    if fresh < 0.7 * len(symbols):
+        if naive.time() >= dtime(9, 40):  # before that there simply aren't enough candles yet
+            from .bot import log
+            log(f"Agents: prices for only {fresh} of {len(symbols)} stocks are up to date - cycle skipped")
         return []
-    msgs, day = [], now.date().isoformat()
-    seen_key = f"agents_seen:{day}"
-    seen = get_state(con, seen_key) or ("00:00" if naive.hour < 10 else (naive - timedelta(minutes=20)).strftime("%H:%M"))
-    sent_key = f"agents_sent:{day}"  # kept in the database: a restart mid-day doesn't resend old trades
-    announced = {tuple(k) for k in json.loads(get_state(con, sent_key) or "[]")}
-    lessons = lessons_for(con, day)
-    for a in AGENTS:
-        trades = save_live(con, day, a.key, run_day(a, today, picks, cfg, lessons.get(a.key)), seen)
-        if naive.time() >= SQUARE_OFF:
-            close_leftovers(con, day, a.key, today, cfg)
-        for t in trades:
-            for opened in (True, False):
-                if not opened and t["pnl"] is None:
-                    continue
-                key = (a.key, t["symbol"], t["entry_time"], opened)
-                if key not in announced:
-                    announced.add(key)
-                    msgs.append(_msg_trade(a, t, opened))
-    set_state(con, sent_key, json.dumps(sorted(announced)))
-    set_state(con, seen_key, max(df.index[-1] for df in today.values()).strftime("%H:%M"))
-    set_state(con, "agents_last_cycle", now.isoformat())
+    key = f"agents_seen:{day}"
+    seen = json.loads(get_state(con, key) or "{}")  # per stock: Yahoo delivers some stocks' candles later than others'
+    can_buy = lambda s, t: t.strftime("%H:%M") > seen.get(s, "") and t >= naive - MAX_AGE
+    lessons, msgs = lessons_for(con, day), []
+    had = {(a.key, t["symbol"]) for a in AGENTS for t in book(con, day, a.key)}
+    try:
+        for a in AGENTS:
+            for t in trade_live(con, day, a, today, picks, cfg, lessons.get(a.key), can_buy):
+                if (a.key, t["symbol"]) not in had:
+                    msgs.append(_msg_trade(a, t, True))
+                if t["exit"] is not None:
+                    msgs.append(_msg_trade(a, t, False))
+    except Exception:
+        con.rollback()  # all or nothing: the next cycle does this step again
+        raise
+    for k, v in ((key, json.dumps({s: df.index[-1].strftime("%H:%M") for s, df in today.items()})),
+                 ("agents_last_cycle", now.isoformat())):
+        con.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (k, v))
+    con.commit()  # the trades and what was seen are saved together: a crash can't keep one without the other
     return msgs
+
+
+def report(con, cfg: dict, now: datetime) -> str | None:
+    """The 3:31 report: settles the day, makes the lessons. None = a trade can't be settled yet (try again soon).
+    Empty text = the agents didn't run today (a holiday)."""
+    day = now.date().isoformat()
+    settle(con, cfg, now)
+    waiting = con.execute("SELECT COUNT(*) FROM agent_trades WHERE mode='live' AND day=? AND exit IS NULL", (day,)).fetchone()[0]
+    if waiting and now.time() < dtime(20, 0):
+        return None
+    traded = con.execute("SELECT 1 FROM agent_trades WHERE mode='live' AND day=?", (day,)).fetchone()
+    if not traded and (get_state(con, "agents_last_cycle") or "")[:10] != day:
+        return ""
+    set_state(con, "agents_lessons", json.dumps(learn(con, (now + timedelta(days=1)).date().isoformat())))
+    return board_text(con, day) + (f"\n⚠️ {waiting} trade(s) still open: no candles to close them with yet." if waiting else "")
 
 
 def quant_picks(con, cfg: dict) -> set:
@@ -447,15 +511,17 @@ def run(cfg: dict, con) -> None:
                         telegram.send("\n\n".join(msgs), rich=True)
                 except Exception as e:  # a bad data minute must not stop the day
                     ui.warn(f"{now:%H:%M} cycle failed: {type(e).__name__}: {str(e)[:150]}")
-        elif now.time() >= dtime(15, 31) and reported != day and con.execute(
-                "SELECT 1 FROM agent_trades WHERE mode='live' AND day=?", (day,)).fetchone():
+        elif now.time() >= dtime(15, 31) and reported != day:
             try:
-                live_cycle(con, cfg, picks, now)  # final replay: every trade now closed at 3:15
+                text = report(con, cfg, now)
             except Exception as e:
-                ui.warn(f"final check failed: {e}")
-            set_state(con, "agents_lessons", json.dumps(learn(con, (now + timedelta(days=1)).date().isoformat())))
-            text = board_text(con, day)
-            ui.console.print(text)
-            telegram.send(text, rich=True)
-            reported, picks = day, quant_picks(con, cfg)
+                ui.warn(f"report failed: {e}")
+                text = None
+            if text is not None:
+                if text:
+                    ui.console.print(text)
+                    telegram.send(text, rich=True)
+                reported, picks = day, quant_picks(con, cfg)
+            else:
+                time.sleep(300)
         time.sleep(15)

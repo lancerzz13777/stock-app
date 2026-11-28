@@ -69,6 +69,31 @@ class Fund(unittest.TestCase):
         self.assertFalse(fund.due(self.con, DAYS[20]))
         self.assertTrue(fund.due(self.con, DAYS[21]))
 
+    def test_a_split_changes_the_share_count_not_the_value(self):
+        fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
+        fund.mark(self.con, self.cfg, DAYS[1])
+        s = STOCKS[-1]
+        q, cost = fund._positions(self.con)[s]
+        self.con.execute("UPDATE prices SET close = (SELECT close FROM prices WHERE symbol=? AND date=?) / 5 WHERE symbol=? AND date=?",
+                         (s, DAYS[1], s, DAYS[2]))
+        self.con.execute("UPDATE prices SET open = close WHERE symbol=?", (s,))
+        self.assertEqual(len(fund._splits(self.con, DAYS[2])), 1)
+        self.assertEqual(fund._positions(self.con)[s], (q * 5, cost / 5))
+        self.assertEqual(fund._splits(self.con, DAYS[2]), [])            # only once
+        fund.mark(self.con, self.cfg, DAYS[2])
+        nav = dict(self.con.execute("SELECT date, nav FROM fund_nav").fetchall())
+        self.assertAlmostEqual(nav[DAYS[2]] / nav[DAYS[1]], 1.055, delta=0.01)  # the stocks' normal ~5.5% rise, no 8% hole
+
+    def test_the_dashboard_never_reads_the_whole_price_table(self):
+        fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
+        seen = []
+        self.con.set_trace_callback(seen.append)
+        fund.summary(self.con, self.cfg)
+        self.con.set_trace_callback(None)
+        for q in (x for x in seen if "FROM prices" in x):
+            plan = str(self.con.execute("EXPLAIN QUERY PLAN " + q).fetchall())
+            self.assertIn("SEARCH", plan, q)                             # a SCAN took 50 s on the laptop
+
     def test_weekly_scorecard_compares_the_week_with_the_nifty(self):
         self.assertIsNone(fund.scorecard(self.con, self.cfg, DAYS[4]))          # nothing valued yet
         fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
@@ -81,7 +106,9 @@ class Fund(unittest.TestCase):
                          (fri,))
         self.con.execute("INSERT INTO agent_trades (day, agent, symbol, mode, pnl) VALUES (?, 'quant', 'Y', 'live', -3)",
                          (last_fri,))                                         # last week: left out
-        card = fund.scorecard(self.con, self.cfg, fri)
+        from unittest import mock
+        with mock.patch.object(agents, "RECORD_FROM", "2026-01-01"):
+            card = fund.scorecard(self.con, self.cfg, fri)
         navs = dict(self.con.execute("SELECT date, nav FROM fund_nav").fetchall())
         self.assertIn(f"this week: <b>{(navs[fri] / navs[last_fri] - 1) * 100:+.2f}%</b> vs Nifty", card)  # from last Friday
         self.assertIn("Breakout Bot: ₹+12.50 (1 trades, 100% won)", card)
@@ -130,6 +157,82 @@ class ServerCare(unittest.TestCase):
         self.assertTrue(any("main loop" in x for x in fund.health(self.con)))
         self.con.execute("UPDATE bot_state SET value=? WHERE key='heartbeat'", (pd.Timestamp.now(tz=IST).isoformat(),))
         self.assertFalse(any("main loop" in x for x in fund.health(self.con)))
+
+    def test_health_flags_unclosed_trades_and_a_missing_report(self):
+        from screener import agents
+        agents.ensure(self.con)
+        self.con.execute("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
+        self.con.execute("INSERT INTO agent_trades (day, agent, symbol, mode) VALUES ('2026-01-05', 'quant', 'SBIN', 'live')")
+        db.set_state(self.con, "agents_last_cycle", "2026-01-05T15:25:00+05:30")
+        bad = " ".join(fund.health(self.con))
+        self.assertIn("never closed", bad)
+        self.assertIn("report for 2026-01-05 was not sent", bad)
+
+    def test_a_dead_tunnel_is_restarted_but_not_when_the_internet_is_down(self):
+        from unittest import mock
+        import requests
+        from screener import tunnel
+        proc, ends = mock.Mock(), []
+        proc.poll = lambda: 0 if ends or len(asked) > 20 else None
+        proc.terminate = lambda: ends.append(1)
+        asked = []
+
+        def get(url, timeout):
+            asked.append(url)
+            if "cdn-cgi" in url and internet or "trycloudflare" in url and alive:
+                return mock.Mock(status_code=403)
+            raise requests.ConnectionError()
+        with mock.patch.object(tunnel.requests, "get", get), mock.patch.object(tunnel.time, "sleep"):
+            for internet, alive, want in ((True, False, 1), (False, False, 0), (True, True, 0)):
+                ends.clear(), asked.clear()
+                tunnel.watch(proc, "https://x.trycloudflare.com", lambda t: None)
+                self.assertEqual(len(ends), want)
+
+    def test_an_unreachable_telegram_delays_messages_and_one_late_price_is_no_holiday(self):
+        from datetime import datetime, timedelta
+        from unittest import mock
+        from screener import bot
+        b = bot.Bot(load_config(), self.con)
+        with mock.patch.object(bot.telegram, "configured", return_value=True), mock.patch.object(bot, "log"):
+            with mock.patch.object(bot.telegram, "send", return_value=False):
+                b.say("one"), b.say("two")
+                b.send_waiting()
+            got = []
+            with mock.patch.object(bot.telegram, "send", side_effect=lambda t, **k: got.append(t) or True):
+                b.send_waiting()
+            self.assertEqual(got, ["one", "two"])
+            t = datetime(2026, 11, 30, 9, 26, tzinfo=bot.IST)
+            with mock.patch.object(bot.wallet, "live_prices", return_value={}):
+                self.assertFalse(b.trading_today(t))
+            with mock.patch.object(bot.wallet, "live_prices", return_value={"SBIN": (1.0, t)}):
+                self.assertTrue(b.trading_today(t + timedelta(minutes=6)))
+
+    def test_the_dashboard_key_never_reaches_the_log(self):
+        from unittest import mock
+        from screener import bot
+        f = Path(self.dir.name) / "b.log"
+        with mock.patch.object(bot, "LOG_FILE", f), mock.patch("builtins.print"):
+            bot.log("link https://a.trycloudflare.com/?k=SECRET-123_x rest")
+        self.assertNotIn("SECRET", f.read_text(encoding="utf-8"))
+
+    def test_one_failed_evening_step_does_not_stop_the_fund(self):
+        from unittest import mock
+        from screener import bot
+        b, said = bot.Bot(load_config(), self.con), []
+        today = bot.datetime.now(bot.IST).date().isoformat()
+        self.con.execute("INSERT INTO prices VALUES ('^NSEI', ?, 1, 1, 1, 1, 1)", (today,))
+        boom = mock.Mock(side_effect=RuntimeError("boom"))
+        with mock.patch.object(bot, "log"), mock.patch.object(bot.prices, "nse_day", return_value=1), \
+                mock.patch.object(bot.pipeline, "update_all"), mock.patch.object(bot.paper, "update", boom), \
+                mock.patch.object(b, "refresh_strategies", boom), mock.patch.object(b, "cmd_picks", boom), \
+                mock.patch.object(bot.dips, "best_dips", boom), mock.patch.object(bot.fund, "save_backup", boom), \
+                mock.patch.object(bot.fund, "health", return_value=["x"]), \
+                mock.patch.object(bot.fund, "evening", return_value="FUND"), \
+                mock.patch.object(bot.fund, "scorecard", return_value=None), \
+                mock.patch.object(b, "say", side_effect=lambda t, **k: said.append(t)):
+            b.daily_job()
+        self.assertIn("FUND", said)
+        self.assertTrue(any("needs a look" in t for t in said))
 
     def test_dashboard_needs_the_key_only_from_the_internet(self):
         from screener import web

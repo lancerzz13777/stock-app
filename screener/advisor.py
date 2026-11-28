@@ -35,8 +35,8 @@ About {name}: trades NSE stocks with small amounts (about Rs {budget} per trade)
 PAPER money (fake money, real prices) in this app. Wants clear, quick answers - no jargon walls.
 
 How to answer:
-- Use the APP FACTS below first: they come from this app's own tested strategy (risk-adjusted momentum,
-  which beat the Nifty on years it was never tuned on), its dip ranking and investor checklists.
+- Use the APP FACTS below first: they come from this app's own tested strategy (its real results on unseen
+  years are in the facts; say plainly if it did not beat the Nifty), its dip ranking and investor checklists.
 - Use Google Search for anything recent: news, results, why a stock moved, today's market.
 - When suggesting a stock, give ONE clear idea: the name, the price, why (2-3 short reasons), the risk,
   and a simple plan (how many shares for Rs {budget}, where to cut the loss). If nothing looks good, say so.
@@ -75,7 +75,7 @@ def pick_model(con, cfg) -> str:
     cached = get_state(con, "gemini_model")
     if cached:
         return cached
-    r = requests.get(f"{API}/models", params={"key": _key(), "pageSize": 200}, timeout=30)
+    r = requests.get(f"{API}/models", params={"pageSize": 200}, headers={"x-goog-api-key": _key()}, timeout=30)
     if r.status_code in (400, 401, 403):
         raise AdvisorError("Google rejected the API key. Check GEMINI_API_KEY in .env.")
     r.raise_for_status()
@@ -106,7 +106,7 @@ def _generate(con, cfg, system: str, contents: list[dict]) -> tuple[str, list[di
         "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1200},
     }
     for attempt in range(2):
-        r = requests.post(f"{API}/models/{model}:generateContent", params={"key": _key()}, json=body, timeout=90)
+        r = requests.post(f"{API}/models/{model}:generateContent", headers={"x-goog-api-key": _key()}, json=body, timeout=90)
         if r.status_code == 404 and attempt == 0:  # model retired - pick another and retry
             from .db import set_state
             set_state(con, "gemini_model", "")

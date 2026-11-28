@@ -77,7 +77,7 @@ Takes about 2 minutes. Research only: it never trades.
 
 ## Live paper fund (runs by itself in the bot)
 Each evening the bot values a ₹10 lakh **paper** portfolio built from the quant engine's picks. Every 21 trading days it re-balances to fresh picks: decided in the evening, traded at the next morning's opening price. Every Friday evening a weekly scorecard on Telegram compares the fund with the Nifty and sums up the agents' week. You'll see one line in the evening report, a message at each re-balance, and a "Live paper fund" section on the dashboard.
-- Fills happen at the evening's NSE close and include every charge. No real orders are ever placed.
+- Re-balances fill at the next morning's opening price and include every charge. A split or bonus in a held stock changes the share count, not the value. No real orders are ever placed.
 - **Live IC** measures whether last month's ranking actually predicted the returns that followed. The backtest says about 0.06. If live IC sits near 0 for 6 months or more, the edge has faded.
 - **The ranking runs on the PC, not the laptop.** The laptop has too little memory to rank about 2,300 stocks. Every evening at 8:30 PM, if the PC is on, it updates its data, ranks every stock and sends the result to the laptop (Windows task "StockApp push-plan", log in `data\push-plan.log`). It skips the work if the laptop's ranking is less than 6 days old. Double-click `push-plan.bat` to run it now. If the PC stays off and a re-balance falls due, the evening report says so and the fund waits.
 - **The same 8:30 PM task looks after the laptop.** It checks the bot is alive and sends "🚨 Stock bot needs a look" to Telegram if not. It copies a backup of everything that can't be downloaded again (trades, fund, wallet, chat) to `data\server-backups\`, keeping 14 days. Weekly, it also runs the Strategy Lab on the full history, delisted stocks included, and sends that honest result to the laptop.
@@ -89,7 +89,7 @@ Each evening the bot values a ₹10 lakh **paper** portfolio built from the quan
 - Every trade saves the conditions at the moment of buying: time of day, the market's direction (share of stocks up), how far the stock had already moved, and volume.
 - Each agent looks at its last 90 days of trades and asks: "Under which condition do I keep losing?"
 - A pattern counts only when it lost in **both** the older and the newer half of those trades. That keeps one bad week from creating a rule. The agent then skips that condition, with at most 2 rules each.
-- Its trade size follows its overall record: 25% for a steady loser, up to 150% for a steady winner. It never goes past the ₹10,000 daily cap, and never to zero, so it keeps measuring.
+- Its trade size follows its overall record: 25% of its limit for a steady loser, up to 100% for a steady winner. It never goes past ₹10,000 a trade (Breakout Bot) or its daily money, and never to zero, so it keeps measuring.
 - Lessons are made after the market closes and used from the next trading day. Telegram and the dashboard explain each one in plain words.
 
 **Quant fund (every month):**
@@ -110,7 +110,9 @@ Two robot day-traders, each with its own **paper** money for the day: Breakout B
 | Breakout Bot | break above the 9:15–9:30 range on strong volume | the app's 60-day day-trade backtest |
 | Quant Bot | the quant engine's top picks above VWAP at 9:30, stop 1.5% | quant score tested monthly, not intraday |
 
-**Retired 24 Nov 2026:** Bounce Bot (buys a stock down 2%+ when a green candle appears) and Trend Rider (buys a stock up 1.5–6% at new highs, 1% trailing stop). Both lost money in their ~80-day backtests: −₹1,629 (22% of trades won) and −₹1,424 (32% won). Their money went to Breakout Bot, the only one that made money in testing (+₹810, 157 trades). Their past trades still show on the dashboard.
+**Retired 23 Nov 2026:** Bounce Bot (buys a stock down 2%+ when a green candle appears) and Trend Rider (buys a stock up 1.5–6% at new highs, 1% trailing stop). Both lost money in their ~80-day backtests: −₹1,629 (22% of trades won) and −₹1,424 (32% won). Their money went to Breakout Bot, the only one that made money in that backtest (+₹810, 157 trades: the same days its rules were chosen on, so it proves little; the bot's own day-trade re-test on 25 Nov 2026 was −₹41 over 84 days). Their past trades still show on the dashboard.
+
+**Results count from 30 Nov 2026.** The agents' records for 20–27 Nov are unreliable (see `DECISIONS.md`, 29 Nov). They're kept and can be opened by day, but totals and lessons leave them out.
 
 **Where they run:** inside the always-on bot on the laptop, every 5-minute candle (config `agents.enabled`).
 
@@ -123,7 +125,7 @@ Two robot day-traders, each with its own **paper** money for the day: Breakout B
 
 The page only reads data; it can't trade. On the PC, `python main.py web` shows the PC's own data at `http://localhost:8050`.
 
-**Dashboard from anywhere (free, no account):** the laptop runs Cloudflare's `cloudflared` (in `stock-app/bin/`, installed 23 Nov 2026). The bot sends a 🌐 link on Telegram that works on mobile data or any Wi-Fi; type `dashboard` to get it again. The link holds a secret key, so keep it private: without the key the page refuses visitors from the internet. The address changes each time the bot restarts, and the bot sends the new one. To switch it off, delete `bin/cloudflared` on the laptop and restart the bot. To install it again:
+**Dashboard from anywhere (free, no account):** the laptop runs Cloudflare's `cloudflared` (in `stock-app/bin/`, installed 23 Nov 2026). The bot sends a 🌐 link on Telegram that works on mobile data or any Wi-Fi; tap 🌐 Dashboard in Telegram to get it again. If the link dies, the bot notices within about 15 minutes and opens a new one. The link holds a secret key, so keep it private: without the key the page refuses visitors from the internet. The address changes each time the bot restarts, and the bot sends the new one. To switch it off, delete `bin/cloudflared` on the laptop and restart the bot. To install it again:
 
 ```
 ssh lancerzz@192.168.1.9 "cd stock-app && mkdir -p bin && curl -sSL -o bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x bin/cloudflared && pkill -f '[m]ain.py run'"
