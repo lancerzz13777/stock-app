@@ -139,7 +139,8 @@ def find_signal(day_df: pd.DataFrame, cfg: dict) -> dict | None:
     """First breakout of one day (needs add_columns already applied). None if no signal."""
     ic = cfg["intraday"]
     n_or = ic["opening_range_minutes"] // 5
-    if len(day_df) <= n_or:
+    n_or = int((day_df.index < day_df.index[0].normalize() + pd.Timedelta(hours=9, minutes=15 + 5 * n_or)).sum()) if len(day_df) else 0
+    if not n_or or len(day_df) <= n_or:  # by the clock: a missing candle must not shift the range
         return None
     or_high = day_df["high"].iloc[:n_or].max()
     or_low = day_df["low"].iloc[:n_or].min()
@@ -383,7 +384,8 @@ def paper_resolve(con, cfg: dict) -> list[str]:
     from . import live
     syms = sorted({r[2] for r in rows})
     save_bars(con, live.candles(syms, cfg, days=5))
-    bars = load_bars(con, syms, since=min(r[1] for r in rows))
+    first = pd.Timestamp(min(r[1] for r in rows)) - pd.Timedelta(days=7)  # earlier days too: the volume average needs them
+    bars = load_bars(con, syms, since=first.date().isoformat())
     events = []
     for pid, day, sym, sig_time in rows:
         df = bars.get(sym)
@@ -392,7 +394,7 @@ def paper_resolve(con, cfg: dict) -> list[str]:
         ddf = add_columns(df)
         ddf = ddf[ddf.index.date == pd.Timestamp(day).date()]
         times = [t.strftime("%H:%M") for t in ddf.index]
-        if sig_time not in times:
+        if sig_time not in times or ddf.index[-1].time() < dtime(15, 5):  # not the whole day: wait, don't close early
             continue
         i = times.index(sig_time) + 1
         if i >= len(ddf):

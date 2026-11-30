@@ -121,6 +121,29 @@ What was wrong, and the fix:
 - "database is locked" came from a read followed by a write in one transaction while another thread saved. The agents' step now takes the write lock first (reproduced in a test).
 - Sales made during the 3:31 report are announced, and the health check reads the day's errors, skipped checks and picks older than 8 days.
 
+## Why the errors and why no profit (1 Dec 2026)
+Asked for by Ayush. Three independent reviews (code, profit, published evidence) and one pre-set test.
+
+Why errors kept coming (about 52 bugs counted from git, by hand):
+- 15 records not safe against restarts or rewrites, 11 assumptions about Yahoo/NSE data never tested, 7 claims never verified, 6 market rules missed, the rest threads, the real laptop, secrets and UI.
+- Several came from earlier fixes. The 29 Nov audit itself broke the day-trade paper test (9:30-9:35 signals thrown away; 4 on 30 Nov, put back) and shipped a split fix that could not see the first split.
+- Changed now: a trade is only bought on the newest candle and never ended by a candle already seen; splits are found even if the day's price is late; suspended stocks keep their last price; wallet moves are locked; nightly checks that the fund's cash and dates add up; holdings that jump 12%+ are announced.
+- Rule from now on: a replay with failures before every deploy, and no figure without a script that makes it.
+- Known and open: bonuses other than 1:1 are only announced (no free ratio feed wired in); demergers look like splits; dividends are not credited; the backtest re-weights kept stocks for free while the fund does not (so "matches the backtest" was wrong); the Rs 50 filter uses prices adjusted by later splits; no holiday calendar for special sessions; no adjustment for splits in the practice wallet; unsent messages are kept in memory only.
+
+Why no profit:
+- Breakout Bot (254 trades, 85 days): +0.289% a trade before costs, 0.204% costs, +0.085% after (t 1.0). At double slippage -0.015%. All of it is the 9:30 candle; without it the edge is -0.014% before costs. 144 other settings: none reaches t 2.
+- Quant Bot: needs +0.22% in a day to pay its costs; the average liquid stock made 0.00%.
+- The fund: about +2.7%/yr over the Nifty (t 0.48) after realistic fills, unseen months, and behind the average eligible stock. An edge that size can't be proven by waiting (137 years); IC needs about 28 months. The Feb/May/Nov 2027 checkpoints can only catch a plain failure.
+- The reported 11.6% was the fixed mix at closing prices; the fund trades the learning mix at the next open.
+
+Four best-evidence strategies, rules fixed before any result (`python research/evidence_test.py`), 2018 to 20 Nov 2026, after charges, slippage and tax, pass = better return AND Sharpe than the Nifty in both halves: none passed.
+- Low volatility 30: 9.8% vs 9.7%, Sharpe 0.76 vs 0.64, worst fall -28% vs -38% (t 0.04).
+- Slow momentum 30: 11.8% vs 9.7%, Sharpe 0.62 vs 0.64, worst fall -44% (t 0.40). Lost the first half.
+- Fixed mix 70/15/15 Nifty/gold/liquid: 11.5% vs 11.2%, Sharpe 1.06 vs 0.80, worst fall -25% vs -36% (t 0.10). Lower return in the first half.
+- Dual momentum: 8.2% vs 10.5% (t -0.35).
+- Yahoo's ETF split history was broken (a 99x day); it was repaired by rule, after the first run showed it. 186 bonuses under 40% in the stock data were adjusted with Yahoo's history before the first run. The liquid fund is assumed at 5.5%/yr.
+
 ## Roadmap
 
 | Phase | What | Status |

@@ -25,7 +25,7 @@ SLIPPAGE = 0.0005       # 0.05%: we pay a little worse than the candle close on 
 SQUARE_OFF = dtime(15, 10)  # the 3:10 candle: F&O stocks stop normal trading at 3:15 (closing auction, since Aug 2026)
 AUCTION = dtime(15, 15)
 RECORD_FROM = "2026-11-30"  # live trades before this day were recorded unreliably: shown, but not counted or learned from
-MAX_AGE = timedelta(minutes=20)  # Yahoo can lag: a buy on an older candle would be at a price no one could still get
+MAX_AGE = timedelta(minutes=12)  # a buy needs the newest candle, closed at most 7 minutes ago
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agent_trades (
@@ -100,7 +100,8 @@ def learn(con, today: str, lookback_days: int = 90) -> dict:
     ensure(con)
     since = (pd.Timestamp(today) - pd.Timedelta(days=lookback_days)).date().isoformat()
     df = pd.read_sql_query("SELECT day, agent, reason, pnl, context FROM agent_trades WHERE pnl IS NOT NULL "
-                           "AND day >= ? AND day < ? AND (mode='backtest' OR day >= ?)", con, params=(since, today, RECORD_FROM))
+                           "AND day >= ? AND day < ? AND (mode='live') = (day >= ?)", con,  # backtest before, live after: no day twice
+                           params=(since, today, RECORD_FROM))
     out = {"made": today}
     for a in AGENTS:
         g = df[df["agent"] == a.key]
@@ -191,10 +192,10 @@ def wants(agent: Agent, r: pd.Series, picks: set) -> dict | None:
 
 
 def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: dict, lessons: dict | None = None,
-            book: list[dict] = (), can_buy=lambda s, t: True) -> list[dict]:
+            book: list[dict] = (), can_buy=lambda s, t: True, can_sell=lambda s, t: True) -> list[dict]:
     """Plays one agent through one day of closed candles. Returns its trades (open ones have exit None).
     lessons: this agent's {size, avoid} from learn(); None = the plain rules (the backtest uses those).
-    book: trades already made today, carried on from. can_buy(symbol, candle time): which candles may still be bought."""
+    book: trades already made today, carried on from. can_buy(symbol, candle time): which candles may still be bought; can_sell: which may still end a trade."""
     size = min(1.0, (lessons or {}).get("size", 1.0))  # per_trade is a limit
     avoid = {tuple(x) for x in (lessons or {}).get("avoid", [])}
     c = cfg["charges_intraday"]
@@ -220,7 +221,7 @@ def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: di
             if df is None or t not in df.index:
                 continue
             b, p = df.loc[t], open_[s]
-            if t.strftime("%H:%M") <= p["entry_time"]:
+            if t.strftime("%H:%M") <= p["entry_time"] or not can_sell(s, t):
                 continue
             if t.time() >= SQUARE_OFF:
                 # never an auction price: without a 3:10 candle, out at the last normal price
@@ -293,12 +294,13 @@ def book(con, day: str, agent: str) -> list[dict]:
     return rows
 
 
-def trade_live(con, day: str, a: Agent, today: dict, picks: set, cfg: dict, lessons: dict | None, can_buy) -> list[dict]:
+def trade_live(con, day: str, a: Agent, today: dict, picks: set, cfg: dict, lessons: dict | None, can_buy,
+               can_sell=lambda s, t: True) -> list[dict]:
     """One step of the day: carries on from the recorded trades and records what changed. A recorded trade is never
     deleted and a closed one is never touched. Returns the trades that opened or closed in this step."""
     before = book(con, day, a.key)
     was = {(t["symbol"], t["entry_time"]): t["exit"] for t in before}
-    after = run_day(a, today, picks, cfg, lessons, before, can_buy)
+    after = run_day(a, today, picks, cfg, lessons, before, can_buy, can_sell)
     changed = [t for t in after if was.get((t["symbol"], t["entry_time"]), "new") != t["exit"]]
     _insert(con, day, a.key, changed, "live")
     return changed
@@ -325,8 +327,9 @@ def settle(con, cfg: dict, now: datetime) -> list[dict]:
     for day, key in todo:
         today = {s: df[df.index.date == pd.Timestamp(day).date()] for s, df in bars.items()}
         today = {s: df.assign(chg=0.0) for s, df in today.items() if len(df) and df.index[-1].time() >= dtime(15, 5)}
-        before = book(con, day, key)
-        for t in run_day(BY_KEY[key], today, set(), cfg, None, before, lambda s, at: False):
+        before, seen = book(con, day, key), json.loads(get_state(con, f"agents_seen:{day}") or "{}")
+        for t in run_day(BY_KEY[key], today, set(), cfg, None, before, lambda s, at: False,
+                         lambda s, at: at.strftime("%H:%M") > seen.get(s, "")):
             if t["symbol"] not in today or all(b["exit"] is not None for b in before if b["symbol"] == t["symbol"]):
                 continue
             if t["exit"] is None:  # no candle from 3:10 on: out at the last price before it
@@ -428,7 +431,10 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
         return []
     key = f"agents_seen:{day}"
     seen = json.loads(get_state(con, key) or "{}")  # per stock: Yahoo delivers some stocks' candles later than others'
-    can_buy = lambda s, t: t.strftime("%H:%M") > seen.get(s, "") and t >= naive - MAX_AGE
+    # only what a trader at the screen could still do: buy on the newest candle, and no exit on a candle that was
+    # already seen (Yahoo revises old candles: a "new" low at 9:45 appearing at 11:45 is no exit)
+    can_sell = lambda s, t: t.strftime("%H:%M") > seen.get(s, "")
+    can_buy = lambda s, t: can_sell(s, t) and t == today[s].index[-1] and t >= naive - MAX_AGE
     lessons, msgs = lessons_for(con, day), []
     had = {(a.key, t["symbol"]) for a in AGENTS for t in book(con, day, a.key)}
     try:
@@ -436,7 +442,7 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
         # ("database is locked", without waiting), and the whole step is lost (30 Nov, 11:21)
         con.execute("BEGIN IMMEDIATE")
         for a in AGENTS:
-            for t in trade_live(con, day, a, today, picks, cfg, lessons.get(a.key), can_buy):
+            for t in trade_live(con, day, a, today, picks, cfg, lessons.get(a.key), can_buy, can_sell):
                 if (a.key, t["symbol"]) not in had:
                     msgs.append(_msg_trade(a, t, True))
                 if t["exit"] is not None:
@@ -444,7 +450,7 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
     except Exception:
         con.rollback()  # all or nothing: the next cycle does this step again
         raise
-    for k, v in ((key, json.dumps({s: df.index[-1].strftime("%H:%M") for s, df in today.items()})),
+    for k, v in ((key, json.dumps(seen | {s: df.index[-1].strftime("%H:%M") for s, df in today.items()})),
                  ("agents_last_cycle", now.isoformat())):
         con.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (k, v))
     con.commit()  # the trades and what was seen are saved together: a crash can't keep one without the other

@@ -24,7 +24,7 @@ from datetime import datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 from .config import ROOT
-from .db import connect
+from .db import connect, get_state
 
 from . import advisor, agents, dips, fund, intraday, news, paper, pipeline, prices, telegram, tgfmt, wallet
 
@@ -133,15 +133,17 @@ class Bot:
     def say(self, text, buttons=None, menu=False, rich=False):
         log("BOT> " + text.replace("\n", " | ")[:3000])  # whole messages: the log is the backup record of trades
         if not telegram.send(text, buttons=buttons, menu=menu, rich=rich) and telegram.configured():
-            self.outbox = (self.outbox + [(text, buttons, menu, rich)])[-50:]
+            self.outbox.append((text, buttons, menu, rich))  # shortcut: in memory; bot.log keeps them if the power goes
+            del self.outbox[:-50]
 
     def send_waiting(self):
         """Sends what an internet drop held back, oldest first."""
-        waiting, self.outbox = self.outbox, []
-        for i, (text, buttons, menu, rich) in enumerate(waiting):
-            if not telegram.send(text, buttons=buttons, menu=menu, rich=rich):
-                self.outbox = waiting[i:] + self.outbox
+        while self.outbox:
+            m = self.outbox[0]
+            if not telegram.send(m[0], buttons=m[1], menu=m[2], rich=m[3]):
                 return
+            if m in self.outbox:  # other threads may add while we send
+                self.outbox.remove(m)
 
     def watched_symbols(self) -> set[str]:
         rows = self.con.execute("SELECT symbol FROM paper_trades WHERE status IN ('pending','open')").fetchall()
@@ -570,7 +572,7 @@ class Bot:
         now = datetime.now(IST)
         today = now.date().isoformat()
         if prices.nse_day(now.date()) is None:
-            if now.time() >= dtime(22, 0):  # still nothing this late: no trading today
+            if now.time() >= dtime(22, 0) and (get_state(self.con, "agents_last_cycle") or "")[:10] != today:  # no trading today
                 self.state_set("daily_done", today)
                 self.say("🌙 No trading today (no closing prices from NSE) — market holiday.")
             return

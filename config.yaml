@@ -210,7 +210,7 @@ wallet:
   price_refresh_seconds: 30    # how often the desk refreshes prices on Yahoo (delayed data)
   price_refresh_seconds_live: 5  # ...and with Angel One live data
   square_off_warning: "15:05"  # start warning you to exit
-  auto_square_off: "15:20"     # still open? closed automatically, like a broker would (they charge extra)
+  auto_square_off: "15:12"     # still open? closed automatically, like a broker would (they charge extra)
 
 # Intraday charges (Zerodha-style, 2024-25). VERIFY with your broker.
 charges_intraday:

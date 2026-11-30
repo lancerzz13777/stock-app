@@ -68,6 +68,7 @@ class LiveMessages(unittest.TestCase):
         self.addCleanup(self.con.close)
         self.cfg, self.bars = load_config(), {}
         for p in (mock.patch.object(live, "candles", lambda syms, *a, **k: {s: self.bars[s] for s in syms if s in self.bars}),
+                  mock.patch("screener.bot.log"),  # never into the real log: the health check reads it
                   mock.patch.object(intraday, "liquid_universe", lambda *a: sorted(self.bars))):
             p.start()
             self.addCleanup(p.stop)
@@ -117,15 +118,30 @@ class LiveMessages(unittest.TestCase):
         self.at("09:45")
         self.assertEqual(len(self.rows()), 1)
 
-    def test_a_late_candle_can_still_be_bought_but_an_old_one_cannot(self):
+    def test_nothing_is_done_on_a_past_candle(self):
         up = [100.0 + 0.01 * k for k in range(75)]
         self.bars = {s: two_days(up) for s in ("A", "B", "C", "X")}
         late = self.bars.pop("X")
         self.at("09:35", picks=())
-        self.bars["X"] = late                                           # X's candles arrive 10 minutes late
-        self.assertEqual(len(self.at("09:45")), 1)
-        self.bars["Z"] = two_days(up)
-        self.assertEqual(self.at("10:30", picks=("Z",)), [])            # an hour late: no one could have bought at 9:30
+        self.bars["X"] = late                                           # X's 9:30 candle arrives 10 minutes late
+        self.assertIn("(09:40)", self.at("09:45")[0])                   # the newest price, not 9:30 at 9:45
+
+    def test_a_revised_old_candle_ends_no_trade(self):
+        good = two_days([100.0 + 0.01 * k for k in range(75)])
+        self.bars = {"X": good}
+        self.at("09:35"), self.at("10:00")
+        revised = good.copy()
+        revised.loc[f"{DAY} 09:45", "low"] = 50.0                       # appears only now
+        self.bars = {"X": revised}
+        self.assertEqual(self.at("10:30"), [])
+        self.assertEqual([r[3] for r in self.rows()], [None])
+
+    def test_backtest_days_and_live_days_are_never_counted_twice(self):
+        t = {"symbol": "X", "qty": 1, "entry": 1.0, "entry_time": "09:30", "exit": 2.0, "exit_time": "10:00",
+             "reason": "stop", "pnl": -1.0}
+        for mode in ("live", "backtest"):
+            agents.save(self.con, "2026-12-01", "breakout", [t], mode)
+        self.assertEqual(agents.learn(self.con, "2026-12-02")["breakout"]["trades"], 1)
 
     def test_the_report_waits_for_candles_and_never_makes_up_a_price(self):
         good = two_days([100.0 + 0.01 * k for k in range(75)])
@@ -202,6 +218,28 @@ class LiveMessages(unittest.TestCase):
         self.bars = {"X": two_days([100.0] * 75)}
         self.at("11:00", picks=())
         self.assertIn("results", self.report("15:31"))
+
+
+class PaperDayTrades(unittest.TestCase):
+    def test_an_early_signal_keeps_its_volume_average_and_half_a_day_waits(self):
+        import os, tempfile
+        from unittest import mock
+        from screener import db, intraday, live
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        con = db.connect(os.path.join(d.name, "t.db"))
+        self.addCleanup(con.close)
+        intraday.ensure(con)
+        con.execute("INSERT INTO intraday_paper (day, symbol, direction, signal_time, status) VALUES (?, 'X', 'LONG', '09:30', 'waiting')",
+                    (DAY,))
+        full = two_days([100.0, 100.2, 100.1] + [101.5] + [101.6] * 71, [1000] * 3 + [9000] + [1000] * 71)
+        status = lambda: con.execute("SELECT status, reason FROM intraday_paper").fetchone()
+        with mock.patch.object(live, "candles", lambda *a, **k: {"X": full[full.index < f"{DAY} 12:00"]}):
+            intraday.paper_resolve(con, load_config())
+        self.assertEqual(status()[0], "waiting")
+        with mock.patch.object(live, "candles", lambda *a, **k: {"X": full}):
+            intraday.paper_resolve(con, load_config())
+        self.assertEqual(status()[0], "closed")
 
 
 class Dashboard(unittest.TestCase):

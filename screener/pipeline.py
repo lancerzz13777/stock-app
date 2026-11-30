@@ -29,6 +29,7 @@ def update_all(cfg, con, limit=None):
     prices.update_prices(con, symbols + [prices.NIFTY_SYMBOL], cfg, refetch=adjusted, nse_ok=days > 0)
     if adjusted:  # put NSE's newer closes back (files are cached), but not on the split stocks: NSE's pre-split
         prices.fill_from_nse(con, [s for s in symbols if s not in adjusted])  # closes would undo the adjustment
+        prices.fill_from_nse(con, sorted(adjusted), days=0)  # today is after the split: safe, and Yahoo may lack it
 
     from . import delivery
     ui.info(f"    delivery %: {delivery.fill(con)} new trading day(s)")

@@ -74,7 +74,7 @@ def _splits(con, day: str) -> list[str]:
     out = []
     for s, q, cost, last in con.execute("SELECT symbol, qty, cost, last FROM fund_positions WHERE last > 0").fetchall():
         o = con.execute("SELECT open, close FROM prices WHERE symbol=? AND date=? AND open > 0 AND close > 0", (s, day)).fetchone()
-        if o and 0.25 < min(abs(x / last - 1) for x in o) <= 0.4:
+        if o and 0.12 < min(abs(x / last - 1) for x in o) <= 0.4:
             out.append(f"⚠️ {s} moved {(o[0] / last - 1) * 100:+.0f}% in a day, shares NOT changed: check for a bonus or split")
         if not o or min(abs(x / last - 1) for x in o) <= 0.4:  # open and close must agree: one bad price is no split
             continue
@@ -123,6 +123,8 @@ def rebalance(con, cfg: dict, plan: dict, day: str, at_open: bool = False) -> di
     at_open: trade at `day`'s opening prices (the live fund: decided one evening, traded next morning)."""
     ch, held = cfg["charges"], _positions(con)
     px = _opens(con, day) if at_open else _last_closes(con, day)
+    for s, c, last in con.execute("SELECT symbol, cost, last FROM fund_positions"):
+        px.setdefault(s, last or c)  # suspended or renamed: its last known price, not what it cost
     sp = plan["spec"]
     latest = pd.Series(plan["latest"], dtype=float).sort_values(ascending=False)
     w = quant.target(latest, held, sp["n"], cfg["lab"]["hold_buffer"],
@@ -130,7 +132,6 @@ def rebalance(con, cfg: dict, plan: dict, day: str, at_open: bool = False) -> di
     cash, sold, bought = _cash(con, cfg), [], []
     for s, (q, cost) in held.items():
         if s not in w.index:
-            px.setdefault(s, cost)  # no price at all in a month: sold at what it cost (rare; flagged in the trade log)
             value = q * px[s]
             fee = side_charges(value, "sell", ch).total
             cash += value - fee
@@ -162,8 +163,10 @@ def rebalance(con, cfg: dict, plan: dict, day: str, at_open: bool = False) -> di
 def mark(con, cfg: dict, day: str) -> None:
     """Values the fund at the day's closes and checks the IC of every ranking that is now a month old."""
     days = [d for d in _days(con) if d <= day]
-    px = {s: _close_of(con, s, day) or c for s, (_, c) in _positions(con).items()}
-    con.executemany("UPDATE fund_positions SET last=? WHERE symbol=?", [(v, s) for s, v in px.items()])
+    px = {s: _close_of(con, s, day) or last or c for s, c, last in con.execute("SELECT symbol, cost, last FROM fund_positions")}
+    # only from a price of this day: otherwise a split could hide behind a restated older close (30 Nov, TECHM)
+    con.executemany("UPDATE fund_positions SET last=? WHERE symbol=? AND EXISTS (SELECT 1 FROM prices p "
+                    "WHERE p.symbol=fund_positions.symbol AND p.date=?)", [(v, s, day) for s, v in px.items()])
     nav = _cash(con, cfg) + sum(q * px.get(s, c) for s, (q, c) in _positions(con).items())
     nifty = con.execute("SELECT close FROM prices WHERE symbol='^NSEI' AND date=?", (day,)).fetchone()
     con.execute("INSERT OR REPLACE INTO fund_nav VALUES (?,?,?,?)", (day, nav, _cash(con, cfg), nifty and nifty[0]))
@@ -185,7 +188,8 @@ def summary(con, cfg: dict) -> dict:
     nav = pd.read_sql_query("SELECT date, nav, nifty FROM fund_nav ORDER BY date", con)
     start = float(cfg["fund"]["capital"])
     days = _days(con)
-    px = {s: (days and _close_of(con, s, days[-1])) or c for s, (_, c) in _positions(con).items()}
+    px = {s: (days and _close_of(con, s, days[-1])) or last or c
+          for s, c, last in con.execute("SELECT symbol, cost, last FROM fund_positions")}
     hold = [{"symbol": s, "qty": q, "cost": c, "price": px[s], "pnl_pct": (px[s] / c - 1) * 100}
             for s, (q, c) in sorted(_positions(con).items())]
     ics = pd.read_sql_query("SELECT date, ic, n FROM fund_ic ORDER BY date", con)
@@ -304,12 +308,15 @@ def backup(con, path) -> int:
     tmp = Path(str(path) + ".new")  # the old backup stays until the new one is complete
     tmp.unlink(missing_ok=True)
     out, n = sqlite3.connect(tmp), 0
+    con.commit()
+    con.execute("BEGIN")  # one moment in time for all tables: cash and positions must belong together
     have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for t in BACKUP_TABLES:
         if t in have:
             df = pd.read_sql_query(f"SELECT * FROM {t}", con)
             df.to_sql(t, out, index=False)
             n += len(df)
+    con.commit()
     out.commit()
     out.close()
     tmp.replace(path)
@@ -369,6 +376,16 @@ def health(con, cfg: dict | None = None) -> list[str]:
     picks = json.loads(g("quant_picks") or "null")
     if picks and pd.Timestamp(picks["at"]) < pd.Timestamp.now() - pd.Timedelta(days=8):
         bad.append(f"the quant picks are old (ranked {picks['at'][:10]}): turn the PC on in the evening")
+    ensure(con)  # the books must add up
+    first = con.execute("SELECT MIN(date) FROM fund_nav").fetchone()[0]
+    if first and cfg:
+        gone = [d for (d,) in con.execute("SELECT date FROM prices WHERE symbol='^NSEI' AND date > ? AND date < ? AND date NOT IN "
+                                          "(SELECT date FROM fund_nav)", (first, now.date().isoformat()))]
+        if gone:
+            bad.append(f"the fund has no value for {', '.join(gone[-3:])}")
+        moved = con.execute("SELECT SUM(CASE side WHEN 'BUY' THEN -qty*price ELSE qty*price END - charges) FROM fund_trades").fetchone()[0] or 0
+        if abs(float(cfg["fund"]["capital"]) + moved - _cash(con, cfg)) > 5:
+            bad.append("the fund's cash doesn't match its trades")
     from . import bot
     try:
         lines = [x for x in bot.LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()

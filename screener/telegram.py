@@ -79,7 +79,10 @@ def send(text: str, buttons: list[list[tuple[str, str]]] | None = None, menu: bo
                                                          "resize_keyboard": True, "is_persistent": True})
             try:
                 _call("sendMessage", params)
-            except requests.HTTPError:
+            except requests.HTTPError as e:
+                if not rich and e.response is not None and e.response.status_code == 400:
+                    print("  ! Telegram refuses this message; dropped")  # else it would block every later one
+                    return True
                 if not rich:
                     raise
                 # Formatting rejected (e.g. an unexpected character) - send it as plain text instead

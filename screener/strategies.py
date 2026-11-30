@@ -168,7 +168,7 @@ def backtest(key: str, f: dict, nifty: pd.Series, cfg: dict, n: int | None = Non
     mfilter = strat.market_filter if use_market_filter is None else use_market_filter
     charges = cfg["charges"]
     dates = [d for d in month_ends(nifty.index) if d >= f["close"].index[0] + pd.Timedelta(days=380)]
-    close = f["close"]
+    close = f["close"].ffill()
 
     cash, pos = capital, {}           # pos: symbol -> shares (float, or int if whole_shares)
     equity, holdings_log, trades, paid = [], [], 0, 0.0

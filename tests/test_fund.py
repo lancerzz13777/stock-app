@@ -84,6 +84,27 @@ class Fund(unittest.TestCase):
         nav = dict(self.con.execute("SELECT date, nav FROM fund_nav").fetchall())
         self.assertAlmostEqual(nav[DAYS[2]] / nav[DAYS[1]], 1.055, delta=0.01)  # the stocks' normal ~5.5% rise, no 8% hole
 
+    def test_a_split_is_found_even_when_the_day_has_no_price_yet(self):
+        fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
+        fund.mark(self.con, self.cfg, DAYS[1])
+        s = STOCKS[-1]
+        q = fund._positions(self.con)[s][0]
+        self.con.execute("UPDATE prices SET close = close / 2 WHERE symbol=?", (s,))  # history restated for a 1:1 bonus
+        self.con.execute("UPDATE prices SET open = close WHERE symbol=?", (s,))
+        self.con.execute("DELETE FROM prices WHERE symbol=? AND date=?", (s, DAYS[2]))  # today's bar missing
+        fund._splits(self.con, DAYS[2]), fund.mark(self.con, self.cfg, DAYS[2])
+        fund._splits(self.con, DAYS[3])
+        self.assertEqual(fund._positions(self.con)[s][0], q * 2)
+
+    def test_a_suspended_stock_keeps_its_last_price_not_its_cost(self):
+        fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
+        s = STOCKS[-1]
+        self.con.execute("UPDATE fund_positions SET last = 1.0 WHERE symbol=?", (s,))
+        self.con.execute("DELETE FROM prices WHERE symbol=?", (s,))
+        fund.mark(self.con, self.cfg, DAYS[1])
+        h = [x for x in fund.summary(self.con, self.cfg)["holdings"] if x["symbol"] == s]
+        self.assertEqual(h[0]["price"], 1.0)
+
     def test_the_dashboard_never_reads_the_whole_price_table(self):
         fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
         seen = []

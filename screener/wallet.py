@@ -6,6 +6,7 @@
 - EXIT: the money is released back with the profit or loss AFTER all intraday charges.
 - Still open at 3:20 PM? It is closed automatically, like a broker would.
 """
+from contextlib import contextmanager
 from datetime import datetime, time as dtime, timedelta
 
 import pandas as pd
@@ -84,6 +85,19 @@ def reset(con, cfg) -> None:
     ensure(con, cfg)
 
 
+@contextmanager
+def _alone(con):
+    """Holds the database while money moves: what is checked inside can't be changed by another thread before the save."""
+    con.commit()
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+
+
 # ------------------------------------------------------------------ live prices
 def live_prices(symbols: list[str]) -> dict[str, tuple[float, datetime]]:
     """Latest price per symbol: {symbol: (price, time of that price in IST)}.
@@ -150,14 +164,16 @@ def buy(con, cfg: dict, symbol: str, amount: float, side: str = "LONG", stop: fl
         target = target or round(price * (1 + sign * w["default_target_pct"] / 100) / TICK) * TICK
     if stop and sign * (price - stop) <= 0 or target and sign * (target - price) <= 0:
         raise WalletError("Stop must be on the losing side and target on the winning side of the price.")
-    cur = con.execute(
-        "INSERT INTO wallet_positions (opened_at, symbol, side, qty, entry, locked, stop, target, status, mode) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
-        (now.strftime("%Y-%m-%d %H:%M:%S"), symbol, side, qty, round(price, 2), locked,
-         round(stop, 2) if stop else None, round(target, 2) if target else None, mode))
-    con.execute("UPDATE wallet SET cash = cash - ? WHERE id=1", (locked,))
-    _log(con, "lock", -locked, cash(con), f"#{cur.lastrowid} {side} {qty} {symbol} @ {price:.2f}")
-    con.commit()
+    with _alone(con):
+        if locked > cash(con):
+            raise WalletError("Not enough free cash any more: another order used it.")
+        cur = con.execute(
+            "INSERT INTO wallet_positions (opened_at, symbol, side, qty, entry, locked, stop, target, status, mode) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+            (now.strftime("%Y-%m-%d %H:%M:%S"), symbol, side, qty, round(price, 2), locked,
+             round(stop, 2) if stop else None, round(target, 2) if target else None, mode))
+        con.execute("UPDATE wallet SET cash = cash - ? WHERE id=1", (locked,))
+        _log(con, "lock", -locked, cash(con), f"#{cur.lastrowid} {side} {qty} {symbol} @ {price:.2f}")
     return position(con, cur.lastrowid)
 
 
@@ -185,13 +201,15 @@ def queue_buy(con, cfg, symbol, amount, mode="day", stop=None, target=None, qty=
         raise WalletError(f"Not enough free cash: need ₹{amount:,.2f}, available ₹{cash(con):,.2f}.")
     if amount * lev < quote[0] * 1.05 - 0.01:
         raise WalletError(f"₹{amount:,.0f} is too little for even 1 share of {symbol} (last ₹{quote[0]:,.2f}).")
-    cur = con.execute(
-        "INSERT INTO wallet_positions (opened_at, symbol, side, qty, entry, locked, stop, target, status, mode) "
-        "VALUES (?, ?, 'LONG', ?, ?, ?, ?, ?, 'queued', ?)",  # qty = shares wanted (0 = as many as the money buys)
-        (_now().strftime("%Y-%m-%d %H:%M:%S"), symbol, qty or 0, quote[0], round(amount, 2), stop, target, mode))
-    con.execute("UPDATE wallet SET cash = cash - ? WHERE id=1", (amount,))
-    _log(con, "lock", -amount, cash(con), f"#{cur.lastrowid} queued buy {symbol} for {amount:.2f}")
-    con.commit()
+    with _alone(con):
+        if amount > cash(con):
+            raise WalletError("Not enough free cash any more: another order used it.")
+        cur = con.execute(
+            "INSERT INTO wallet_positions (opened_at, symbol, side, qty, entry, locked, stop, target, status, mode) "
+            "VALUES (?, ?, 'LONG', ?, ?, ?, ?, ?, 'queued', ?)",  # qty = shares wanted (0 = as many as the money buys)
+            (_now().strftime("%Y-%m-%d %H:%M:%S"), symbol, qty or 0, quote[0], round(amount, 2), stop, target, mode))
+        con.execute("UPDATE wallet SET cash = cash - ? WHERE id=1", (amount,))
+        _log(con, "lock", -amount, cash(con), f"#{cur.lastrowid} queued buy {symbol} for {amount:.2f}")
     return position(con, cur.lastrowid)
 
 
@@ -209,16 +227,16 @@ def queue_sell(con, pid: int) -> dict:
 def cancel_queued(con) -> list[dict]:
     """Cancels queued buys (money back) and queued sells."""
     out = []
-    for q in queued_orders(con):
-        con.execute("UPDATE wallet_positions SET status='cancelled' WHERE id=?", (q["id"],))
-        con.execute("UPDATE wallet SET cash = cash + ? WHERE id=1", (q["locked"],))
-        _log(con, "release", q["locked"], cash(con), f"#{q['id']} queued buy {q['symbol']} cancelled")
-        out.append(q)
-    for p in open_positions(con):
-        if p.get("sell_queued"):
-            con.execute("UPDATE wallet_positions SET sell_queued=0 WHERE id=?", (p["id"],))
-            out.append(p)
-    con.commit()
+    with _alone(con):
+        for q in queued_orders(con):
+            con.execute("UPDATE wallet_positions SET status='cancelled' WHERE id=?", (q["id"],))
+            con.execute("UPDATE wallet SET cash = cash + ? WHERE id=1", (q["locked"],))
+            _log(con, "release", q["locked"], cash(con), f"#{q['id']} queued buy {q['symbol']} cancelled")
+            out.append(q)
+        for p in open_positions(con):
+            if p.get("sell_queued"):
+                con.execute("UPDATE wallet_positions SET sell_queued=0 WHERE id=?", (p["id"],))
+                out.append(p)
     return out
 
 
@@ -232,7 +250,11 @@ def fill_queued(con, cfg, prices: dict | None = None) -> list[tuple[str, dict]]:
         return events
     syms = [q["symbol"] for q in todo_buy + todo_sell]
     prices = {**(prices or {}), **live_prices(syms)}
+    con.commit()
+    con.execute("BEGIN IMMEDIATE")
     for q in todo_buy:
+        if position(con, q["id"])["status"] != "queued":  # cancelled while the prices were being fetched
+            continue
         quote = prices.get(q["symbol"])
         if not is_fresh(quote):  # holiday / no trade yet today: keep waiting
             continue
@@ -260,7 +282,8 @@ def fill_queued(con, cfg, prices: dict | None = None) -> list[tuple[str, dict]]:
     con.commit()
     for p in todo_sell:
         quote = prices.get(p["symbol"])
-        if is_fresh(quote):
+        now = position(con, p["id"])
+        if is_fresh(quote) and now["status"] == "open" and now.get("sell_queued"):
             events.append(("sold", {**p, **sell(con, cfg, p["id"], quote[0], reason="sold at market open")}))
     return events
 
@@ -303,11 +326,14 @@ def sell(con, cfg: dict, pid: int, price: float | None = None, reason: str = "yo
         price = quote[0]
     result = round(unrealised(p, price, cfg), 2)
     back = round(p["locked"] + result, 2)
-    con.execute("UPDATE wallet_positions SET status='closed', closed_at=?, exit=?, reason=?, net_pnl=? WHERE id=?",
-                (_now().strftime("%Y-%m-%d %H:%M:%S"), round(price, 2), reason, result, pid))
-    con.execute("UPDATE wallet SET cash = cash + ? WHERE id=1", (back,))
-    _log(con, "release", back, cash(con), f"#{pid} {p['symbol']} exit @ {price:.2f}: {result:+.2f}")
-    con.commit()
+    with _alone(con):
+        done = con.execute("UPDATE wallet_positions SET status='closed', closed_at=?, exit=?, reason=?, net_pnl=? "
+                           "WHERE id=? AND status='open'",
+                           (_now().strftime("%Y-%m-%d %H:%M:%S"), round(price, 2), reason, result, pid)).rowcount
+        if not done:
+            raise WalletError("That position was just closed.")
+        con.execute("UPDATE wallet SET cash = cash + ? WHERE id=1", (back,))
+        _log(con, "release", back, cash(con), f"#{pid} {p['symbol']} exit @ {price:.2f}: {result:+.2f}")
     return position(con, pid)
 
 
@@ -336,7 +362,7 @@ def exit_advice(p: dict, price: float, now: datetime, cfg: dict) -> list[tuple[s
     if hold:
         return out
     if now.time() >= sq:
-        out.append(("sq_now", "exit", f"⏰ 3:15 PM - EXIT {p['symbol']} NOW. Day trades must be closed today "
+        out.append(("sq_now", "exit", f"⏰ 3:10 PM - EXIT {p['symbol']} NOW. Day trades must be closed today "
                                       f"(currently ₹{gain:+,.2f})."))
     elif now.time() >= _t(w["square_off_warning"]):
         mins = (datetime.combine(now.date(), sq) - now.replace(tzinfo=None)).seconds // 60
@@ -367,7 +393,10 @@ def auto_square_off(con, cfg: dict, prices: dict) -> list[dict]:
         if old_day or now.time() >= _t(cfg["wallet"]["auto_square_off"]):
             q = prices.get(p["symbol"]) or live_prices([p["symbol"]]).get(p["symbol"])
             if is_fresh(q, now):
-                closed.append(sell(con, cfg, p["id"], q[0], reason="auto square-off (you didn't exit in time)"))
+                try:
+                    closed.append(sell(con, cfg, p["id"], q[0], reason="auto square-off (you didn't exit in time)"))
+                except WalletError:
+                    pass  # you sold it yourself in this very moment
     return closed
 
 
