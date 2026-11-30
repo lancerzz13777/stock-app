@@ -38,7 +38,7 @@ class Agents(unittest.TestCase):
         trades = self.run_agent("quant", bars, picks=bars)
         self.assertEqual(len(trades), 4)                                    # its 4-trade limit
         self.assertLessEqual(sum(t["qty"] * t["entry"] for t in trades), agents.BY_KEY["quant"].cap)
-        self.assertTrue(all(t["reason"] == "closed 3:15" and t["exit_time"] == "15:15" for t in trades))
+        self.assertTrue(all(t["reason"] == "closed 3:10" and t["exit_time"] == "15:10" for t in trades))
 
     def test_stop_loss_sells_on_the_way_down(self):
         path = [100.0 + 0.01 * k for k in range(4)] + [100.05 - 0.2 * k for k in range(15)] + [97.0] * 56  # buy at 9:30, then a slow 3% fall
@@ -91,9 +91,9 @@ class LiveMessages(unittest.TestCase):
         self.bars = {"X": two_days([100.0 + 0.01 * k for k in range(75)])}
         self.assertEqual(len(self.at("09:35")), 1)                      # Quant Bot bought at 9:30
         self.assertEqual(self.at("09:35"), [])                          # a restart: state is in the database
-        self.assertEqual(len(self.at("15:20")), 1)                      # closed at 3:15
+        self.assertEqual(len(self.at("15:20")), 1)                      # closed at 3:10
         self.assertEqual(self.at("15:25"), [])
-        self.assertEqual(self.rows()[0][4], "closed 3:15")
+        self.assertEqual(self.rows()[0][4], "closed 3:10")
 
     def test_a_broken_or_revised_feed_never_changes_the_record(self):
         good = two_days([100.0 + 0.01 * k for k in range(75)])
@@ -136,8 +136,8 @@ class LiveMessages(unittest.TestCase):
         self.assertIsNone(self.rows()[0][3])
         self.bars = {"X": good}                                         # it comes back
         self.assertIn("Quant Bot", self.report("16:10"))
-        self.assertEqual(self.rows()[0][4], "closed 3:15")
-        self.assertAlmostEqual(self.rows()[0][3], good.loc[f"{DAY} 15:15", "open"] * (1 - agents.SLIPPAGE), places=2)
+        self.assertEqual(self.rows()[0][4], "closed 3:10")
+        self.assertAlmostEqual(self.rows()[0][3], good.loc[f"{DAY} 15:10", "open"] * (1 - agents.SLIPPAGE), places=2)
 
     def test_the_limits_hold_over_a_whole_day_of_cycles(self):
         import json
@@ -162,6 +162,40 @@ class LiveMessages(unittest.TestCase):
         del self.bars["X"]
         self.assertEqual(self.at("10:00", picks=()), [])                # 3 of 4 stocks: the cycle runs, X has no candles
         self.assertEqual([r[3] for r in self.rows()], [None])
+
+    def test_no_exit_at_an_auction_price_and_it_is_announced(self):
+        from datetime import datetime
+        from screener import intraday
+        good = two_days([100.0 + 0.01 * k for k in range(75)])
+        self.bars = {"X": good}
+        self.at("09:35")
+        gap = good[~((good.index >= f"{DAY} 15:10") & (good.index < f"{DAY} 15:25"))].copy()
+        gap.loc[gap.index >= f"{DAY} 15:25", ["open", "high", "low", "close"]] = 130.0   # the closing auction
+        self.bars = {"X": gap}
+        said = []
+        agents.report(self.con, self.cfg, datetime(2026, 11, 20, 15, 31, tzinfo=intraday.IST), said.append)
+        self.assertAlmostEqual(self.rows()[0][3], good.loc[f"{DAY} 15:05", "close"] * (1 - agents.SLIPPAGE), places=2)
+        self.assertEqual(len(said), 1)
+        self.assertIn("sold X", said[0])
+
+    def test_another_job_saving_in_the_middle_cannot_lose_the_step(self):
+        import sqlite3
+        from unittest import mock
+        self.bars = {"X": two_days([100.0 + 0.01 * k for k in range(75)])}
+        other = sqlite3.connect(self.con.execute("PRAGMA database_list").fetchone()[2], timeout=0)
+        self.addCleanup(other.close)
+        real, refused = agents.run_day, []
+
+        def run_day(*a, **k):
+            try:
+                other.execute("INSERT OR REPLACE INTO app_state VALUES ('news', '1')")
+                other.commit()
+            except sqlite3.OperationalError:
+                refused.append(1)                                       # it has to wait for us, not the other way round
+            return real(*a, **k)
+        with mock.patch.object(agents, "run_day", run_day):
+            self.assertEqual(len(self.at("09:35")), 1)
+        self.assertEqual(len(refused), len(agents.AGENTS))
 
     def test_a_holiday_gives_no_report_and_a_day_without_trades_does(self):
         self.assertEqual(self.report("15:31"), "")

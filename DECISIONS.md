@@ -115,6 +115,12 @@ What was wrong, and the fix:
 - Other fixes: splits in the fund, database locks during NSE downloads, the Gemini and dashboard keys in logs, nightly backups on the laptop, and health checks for the dashboard, unclosed trades, missing reports and old picks.
 - The learned or equal mix in the quant engine was picked by its unseen-years result (peeking). It is now picked on the choosing years, so the backtest figures stored before 29 Nov are slightly flattering and the next ranking can differ.
 
+## First live day after the audit (30 Nov 2026)
+- The audit's split fix missed TECHM's 1:1 bonus: it compares with the last saved price, a column that was still empty that day. Corrected by hand with the same code: 22 to 44 shares, fund value of 30 Nov from 985,824 to about 1,006,735. Days before it are unaffected. A 25-40% jump is now announced, not guessed at.
+- Exits at 3:15 were not possible for F&O stocks: since 3 Aug 2026 they stop normal trading at 3:15 (from 7 Dec: 3:30). All exits now use the 3:10 candle and never an auction price. The weekly backtest changes with it.
+- "database is locked" came from a read followed by a write in one transaction while another thread saved. The agents' step now takes the write lock first (reproduced in a test).
+- Sales made during the 3:31 report are announced, and the health check reads the day's errors, skipped checks and picks older than 8 days.
+
 ## Roadmap
 
 | Phase | What | Status |

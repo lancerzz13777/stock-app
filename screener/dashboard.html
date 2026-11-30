@@ -204,7 +204,7 @@ function render() {
       <td class="num">${t.exit != null ? rs(t.exit, false) : "–"}</td>
       <td class="num ${cls(t.pnl)}"><b>${t.pnl != null ? rs(t.pnl) : "–"}</b></td>
       <td>${esc(t.reason === "open" ? "" : t.reason)}</td></tr>`).join("")
-    : `<tr><td colspan="9" class="empty">No trades yet on this day. Agents trade 9:30–3:15 on market days.</td></tr>`;
+    : `<tr><td colspan="9" class="empty">No trades yet on this day. Agents trade 9:30–3:10 on market days.</td></tr>`;
 
   // backtest + picks
   $("bt").innerHTML = D.backtest.filter(a => a.key !== "quant" && a.trades).map(a => `<tr><td>${esc(a.agent)}</td>

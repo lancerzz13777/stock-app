@@ -74,6 +74,8 @@ def _splits(con, day: str) -> list[str]:
     out = []
     for s, q, cost, last in con.execute("SELECT symbol, qty, cost, last FROM fund_positions WHERE last > 0").fetchall():
         o = con.execute("SELECT open, close FROM prices WHERE symbol=? AND date=? AND open > 0 AND close > 0", (s, day)).fetchone()
+        if o and 0.25 < min(abs(x / last - 1) for x in o) <= 0.4:
+            out.append(f"⚠️ {s} moved {(o[0] / last - 1) * 100:+.0f}% in a day, shares NOT changed: check for a bonus or split")
         if not o or min(abs(x / last - 1) for x in o) <= 0.4:  # open and close must agree: one bad price is no split
             continue
         r = last / o[0]
@@ -169,8 +171,9 @@ def mark(con, cfg: dict, day: str) -> None:
         if d not in days or days.index(d) + quant.HORIZON >= len(days):
             continue  # its month isn't over yet
         later = _last_closes(con, days[days.index(d) + quant.HORIZON], d)
+        then = _last_closes(con, d)  # today's history, so a split since then doesn't look like a loss
         df = pd.read_sql_query("SELECT symbol, score, close FROM fund_scores WHERE date=?", con, params=(d,))
-        df["ret"] = df["symbol"].map(later) / df["close"] - 1
+        df["ret"] = df["symbol"].map(later) / df["symbol"].map(then).fillna(df["close"]) - 1
         df = df.dropna()
         if len(df) >= quant.MIN_STOCKS:
             con.execute("INSERT OR REPLACE INTO fund_ic VALUES (?,?,?)",
@@ -364,8 +367,20 @@ def health(con, cfg: dict | None = None) -> list[str]:
     if last_day and (now.hour >= 16 or last_day < now.date().isoformat()) and (g("agents_report") or "") < last_day:
         bad.append(f"the agents' 3:31 report for {last_day} was not sent")
     picks = json.loads(g("quant_picks") or "null")
-    if picks and pd.Timestamp(picks["at"]) < pd.Timestamp.now() - pd.Timedelta(days=12):
+    if picks and pd.Timestamp(picks["at"]) < pd.Timestamp.now() - pd.Timedelta(days=8):
         bad.append(f"the quant picks are old (ranked {picks['at'][:10]}): turn the PC on in the evening")
+    from . import bot
+    try:
+        lines = [x for x in bot.LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if x.startswith(f"[{now.date().isoformat()}")]
+    except OSError:
+        lines = []
+    errors = [x[22:100] for x in lines if "] ERROR in " in x]
+    skipped = sum("cycle skipped" in x for x in lines)
+    if errors:
+        bad.append(f"{len(errors)} error(s) today, the last: {errors[-1]}")
+    if skipped >= 6:  # 30 minutes of the day
+        bad.append(f"the agents skipped {skipped} checks today (no fresh prices: internet or Yahoo)")
     done = g("daily_done")
     if now.weekday() < 5 and now.hour >= 20 and (not done or done < (now - pd.Timedelta(days=4)).date().isoformat()):
         bad.append(f"no evening update since {done}")

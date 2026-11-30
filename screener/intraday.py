@@ -1,11 +1,11 @@
-"""DAY TRADING: Opening Range Breakout (ORB) on 5-minute candles, all positions closed by 3:15 PM.
+"""DAY TRADING: Opening Range Breakout (ORB) on 5-minute candles, all positions closed by 3:10 PM.
 
 Strategy (all numbers in config.yaml -> intraday):
 1. Opening range = high/low of the first 15 minutes (9:15-9:30).
 2. LONG signal: a 5-min candle CLOSES above the range high, above VWAP, on volume >= 1.5x average.
    (SHORT is the mirror image, only if allow_short: true.)
 3. Entry at the NEXT candle's open. Stop at the other side of the range, kept between 0.3% and 1%.
-   Target = 2x the risk. If neither is hit, square off at 3:15 PM.
+   Target = 2x the risk. If neither is hit, square off at 3:10 PM.
 4. Max 2 trades a day. One trade per stock per day.
 
 Free data limits: Yahoo gives ~60 days of 5-min history, and live candles can be several minutes
@@ -193,7 +193,7 @@ def simulate(day_df: pd.DataFrame, start_i: int, direction: str, stop: float, ta
         b = day_df.iloc[i]
         ts = day_df.index[i]
         if ts.time() >= sq:
-            return b["open"], "square-off 3:15", ts.strftime("%H:%M")
+            return b["open"], "square-off 3:10", ts.strftime("%H:%M")
         if (long and b["open"] <= stop) or (not long and b["open"] >= stop):
             return b["open"], "stop (gap)", ts.strftime("%H:%M")
         if (long and b["low"] <= stop) or (not long and b["high"] >= stop):

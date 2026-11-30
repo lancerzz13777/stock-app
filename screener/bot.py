@@ -887,7 +887,7 @@ class Bot:
 
     def agents_report(self):
         now = datetime.now(IST)
-        text = agents.report(self.con, self.cfg, now)
+        text = agents.report(self.con, self.cfg, now, lambda m: self.say(m, rich=True))
         if text is None:
             log("Agents: a trade can't be settled yet (no candles) - the report waits")
             return

@@ -2,7 +2,7 @@
 
 Each agent watches the 100 most-traded NSE stocks on 5-minute candles and follows one strategy.
 It buys only with its own day's money (no leverage, never more), uses a stop-loss on every trade
-and closes everything by 3:15 PM. The next day starts again from the same amount. P&L is after intraday charges.
+and closes everything by 3:10 PM. The next day starts again from the same amount. P&L is after intraday charges.
 
 The same code runs on past candles (a backtest) and on live candles (the day's trading). Live, every trade is
 saved the moment it is made, with its stop and target; each cycle carries on from the saved trades and may buy
@@ -22,7 +22,8 @@ from .db import get_state, set_state
 from .intraday import IST
 
 SLIPPAGE = 0.0005       # 0.05%: we pay a little worse than the candle close on every fill
-SQUARE_OFF = dtime(15, 15)
+SQUARE_OFF = dtime(15, 10)  # the 3:10 candle: F&O stocks stop normal trading at 3:15 (closing auction, since Aug 2026)
+AUCTION = dtime(15, 15)
 RECORD_FROM = "2026-11-30"  # live trades before this day were recorded unreliably: shown, but not counted or learned from
 MAX_AGE = timedelta(minutes=20)  # Yahoo can lag: a buy on an older candle would be at a price no one could still get
 
@@ -51,7 +52,7 @@ class Agent:
 AGENTS = [  # trading now
     Agent("breakout", "Breakout Bot", "Buys a break above the 9:15-9:30 range on strong volume, above VWAP; target 2x risk",
           "the app's opening-range setup, backtested on 60 days", 10_000, 3, dtime(9, 30), dtime(13, 30), 30_000),
-    Agent("quant", "Quant Bot", "At 9:30 buys the quant engine's top picks that trade above VWAP; stop 1.5%, out by 3:15",
+    Agent("quant", "Quant Bot", "At 9:30 buys the quant engine's top picks that trade above VWAP; stop 1.5%, out by 3:10",
           "quant score tested monthly, not intraday", 2500, 4, dtime(9, 30), dtime(10, 0)),
 ]
 RETIRED = [  # 23 Nov 2026: lost money in their own ~80-day backtests; kept so their past trades still show
@@ -222,7 +223,8 @@ def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: di
             if t.strftime("%H:%M") <= p["entry_time"]:
                 continue
             if t.time() >= SQUARE_OFF:
-                cash += close(s, b["open"], "closed 3:15", t)
+                # never an auction price: without a 3:10 candle, out at the last normal price
+                cash += close(s, b["open"] if t.time() < AUCTION else df[df.index < t]["close"].iloc[-1], "closed 3:10", t)
             elif b["open"] <= p["stop"]:
                 cash += close(s, b["open"], "stop (gap)", t)
             elif b["low"] <= p["stop"]:
@@ -287,7 +289,7 @@ def book(con, day: str, agent: str) -> list[dict]:
         (day, agent))]
     for t in rows:
         t["context"] = json.loads(t["context"] or "null")
-        t["stop"] = t["stop"] or 0.0  # rows from before stops were saved: only the 3:15 exit applies
+        t["stop"] = t["stop"] or 0.0  # rows from before stops were saved: only the 3:10 exit applies
     return rows
 
 
@@ -322,14 +324,14 @@ def settle(con, cfg: dict, now: datetime) -> list[dict]:
     bars, out = intraday.load_bars(con, symbols, since=min(d for d, _ in todo)), []
     for day, key in todo:
         today = {s: df[df.index.date == pd.Timestamp(day).date()] for s, df in bars.items()}
-        today = {s: df.assign(chg=0.0) for s, df in today.items() if len(df) and df.index[-1].time() >= dtime(15, 10)}
+        today = {s: df.assign(chg=0.0) for s, df in today.items() if len(df) and df.index[-1].time() >= dtime(15, 5)}
         before = book(con, day, key)
         for t in run_day(BY_KEY[key], today, set(), cfg, None, before, lambda s, at: False):
             if t["symbol"] not in today or all(b["exit"] is not None for b in before if b["symbol"] == t["symbol"]):
                 continue
-            if t["exit"] is None:  # no candle from 3:15 on: out at the last price before it
+            if t["exit"] is None:  # no candle from 3:10 on: out at the last price before it
                 last = today[t["symbol"]].iloc[-1]["close"] * (1 - SLIPPAGE)
-                t = {**t, "exit": round(last, 2), "exit_time": "15:15", "reason": "closed 3:15",
+                t = {**t, "exit": round(last, 2), "exit_time": "15:10", "reason": "closed 3:10",
                      "pnl": round(intraday.pnl("LONG", t["entry"], last, t["qty"], cfg["charges_intraday"]), 2)}
             _insert(con, day, key, [t], "live")
             out.append({**t, "agent": key, "day": day})
@@ -417,7 +419,7 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
     data = {s: df[df.index + pd.Timedelta(minutes=5) <= naive] for s, df in data.items()}  # closed candles only
     today = prepare(data, now.date())
     # an internet drop or a Yahoo hiccup: do nothing now, the next cycle carries on
-    upto = min(naive, naive.replace(hour=15, minute=30, second=0, microsecond=0)) - timedelta(minutes=15)
+    upto = min(naive, naive.replace(hour=15, minute=20, second=0, microsecond=0)) - timedelta(minutes=15)
     fresh = sum(1 for df in today.values() if df.index[-1] >= upto)
     if fresh < 0.7 * len(symbols):
         if naive.time() >= dtime(9, 40):  # before that there simply aren't enough candles yet
@@ -430,6 +432,9 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
     lessons, msgs = lessons_for(con, day), []
     had = {(a.key, t["symbol"]) for a in AGENTS for t in book(con, day, a.key)}
     try:
+        # take the write lock before reading the book: if another job saves in between, SQLite refuses ours at once
+        # ("database is locked", without waiting), and the whole step is lost (30 Nov, 11:21)
+        con.execute("BEGIN IMMEDIATE")
         for a in AGENTS:
             for t in trade_live(con, day, a, today, picks, cfg, lessons.get(a.key), can_buy):
                 if (a.key, t["symbol"]) not in had:
@@ -446,11 +451,12 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
     return msgs
 
 
-def report(con, cfg: dict, now: datetime) -> str | None:
+def report(con, cfg: dict, now: datetime, say=lambda text: None) -> str | None:
     """The 3:31 report: settles the day, makes the lessons. None = a trade can't be settled yet (try again soon).
     Empty text = the agents didn't run today (a holiday)."""
     day = now.date().isoformat()
-    settle(con, cfg, now)
+    for t in settle(con, cfg, now):
+        say(_msg_trade(BY_KEY[t["agent"]], t, False) + ("" if t["day"] == day else f" ({t['day']})"))
     waiting = con.execute("SELECT COUNT(*) FROM agent_trades WHERE mode='live' AND day=? AND exit IS NULL", (day,)).fetchone()[0]
     if waiting and now.time() < dtime(20, 0):
         return None
@@ -492,9 +498,9 @@ def run(cfg: dict, con) -> None:
         import ctypes
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
     picks, last_candle, reported = quant_picks(con, cfg), None, None  # before 9:15, not during the first scan
-    ui.ok("Agents running (paper only). They trade 9:30-3:15 on market days; results go to Telegram. Ctrl+C stops.")
+    ui.ok("Agents running (paper only). They trade 9:30-3:10 on market days; results go to Telegram. Ctrl+C stops.")
     telegram.send("🤖 <b>Trading agents switched on</b> (paper only): " + ", ".join(a.name for a in AGENTS)
-                  + ". Paper money only, everything closed by 3:15.", rich=True)
+                  + ". Paper money only, everything closed by 3:10.", rich=True)
     while True:
         now = datetime.now(IST)
         day = now.date().isoformat()
@@ -513,7 +519,7 @@ def run(cfg: dict, con) -> None:
                     ui.warn(f"{now:%H:%M} cycle failed: {type(e).__name__}: {str(e)[:150]}")
         elif now.time() >= dtime(15, 31) and reported != day:
             try:
-                text = report(con, cfg, now)
+                text = report(con, cfg, now, lambda m: telegram.send(m, rich=True))
             except Exception as e:
                 ui.warn(f"report failed: {e}")
                 text = None

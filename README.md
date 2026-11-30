@@ -103,7 +103,7 @@ Tests the classic pairs trade (buy the stock that fell behind its partner, short
 
 ## Trading agents (menu → A1 backtest, A2 run; or double-click `agents.bat`)
 
-Two robot day-traders, each with its own **paper** money for the day: Breakout Bot ₹30,000 (up to ₹10,000 a trade, 3 trades), Quant Bot ₹10,000. They never use more than that and there's no leverage. Each trade has a stop-loss, and everything closes by 3:15 PM:
+Two robot day-traders, each with its own **paper** money for the day: Breakout Bot ₹30,000 (up to ₹10,000 a trade, 3 trades), Quant Bot ₹10,000. They never use more than that and there's no leverage. Each trade has a stop-loss, and everything closes by 3:10 PM:
 
 | Agent | Strategy | Backed by |
 |---|---|---|
@@ -206,7 +206,7 @@ Buying only works during market hours (Mon–Fri 9:15 AM–3:00 PM) because fill
 2. **Buy signal:** a 5-minute candle closes **above the range high**, above **VWAP** (the day's average price) and on
    **1.5× normal volume**.
 3. **Stop-loss** goes below the range, kept between 0.3% and 1%. **Target** = 2× the risk.
-4. **Everything is closed by 3:15 PM.** No new trades after 1:30 PM. **Max 2 trades a day.** Only the 100 most-traded stocks.
+4. **Everything is closed by 3:10 PM.** No new trades after 1:30 PM. **Max 2 trades a day.** Only the 100 most-traded stocks.
 
 Charges are **intraday** rates (brokerage 0.03% or ₹20, STT 0.025% on the sell side only, no DP charge). All of this can be changed in
 `config.yaml` → `intraday:`.
