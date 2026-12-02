@@ -144,6 +144,11 @@ Four best-evidence strategies, rules fixed before any result (`python research/e
 - Dual momentum: 8.2% vs 10.5% (t -0.35).
 - Yahoo's ETF split history was broken (a 99x day); it was repaired by rule, after the first run showed it. 186 bonuses under 40% in the stock data were adjusted with Yahoo's history before the first run. The liquid fund is assumed at 5.5%/yr.
 
+## Every loss explained (3 Dec 2026)
+- Asked for by Ayush: "on every loss find a pattern and keep it in memory". Each losing sale message now shows the conditions when it was bought and the agent's weakest of them (trades, win rate, average) from its whole record.
+- A single loss does NOT create a rule: a condition is only skipped when learn() finds it losing in older AND newer trades (t <= -1.5, 8+ trades). Rules from single losses would remove most trades and fit noise.
+- The laptop was off from 1 Dec 13:51 IST (abrupt, no shutdown logged; internet dropped from about 11:30) to 3 Dec 00:55. 2 Dec was missed; the 6 trades left open on 1 Dec are settled from 1 Dec's real candles at the next 3:31 report.
+
 ## Roadmap
 
 | Phase | What | Status |
