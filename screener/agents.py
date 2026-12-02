@@ -137,6 +137,31 @@ def learn(con, today: str, lookback_days: int = 90) -> dict:
     return out
 
 
+def loss_note(con, key: str, t: dict) -> str:
+    """For a losing trade: the conditions when it was bought, and how the agent's trades did under the worst of them.
+    Only explains; avoiding a condition is learn()'s job (it must lose in older AND newer trades first)."""
+    ctx = t.get("context")
+    ctx = json.loads(ctx) if isinstance(ctx, str) else ctx
+    if not ctx or t.get("pnl") is None or t["pnl"] >= 0:
+        return ""
+    try:  # only words: a failure here must never undo a trading step
+        df = pd.read_sql_query("SELECT pnl, context FROM agent_trades WHERE agent=? AND pnl IS NOT NULL AND context IS NOT NULL "
+                               "AND context != 'null' AND (mode='live') = (day >= ?)", con, params=(key, RECORD_FROM))
+        past = [json.loads(x) for x in df["context"]]
+    except Exception:
+        return ""
+    worst = None
+    for f, bucket in ctx.items():
+        p = df["pnl"][[x.get(f) == bucket for x in past]]
+        if len(p) >= 5 and (worst is None or p.mean() < worst[0]):
+            worst = (p.mean(), bucket, len(p), (p > 0).mean())
+    note = "\n   Bought when: " + ", ".join(ctx[f] for f in FEATURES if f in ctx)
+    if worst and worst[0] < 0:
+        return note + (f"\n   Weak spot: '{worst[1]}' ({worst[2]} trades, {worst[3]:.0%} won, ₹{worst[0]:+,.0f} a trade). "
+                       "It is skipped once it loses in older AND newer trades.")
+    return note + "\n   Trades under these conditions made money on average: no pattern, likely chance."
+
+
 def lessons_for(con, day: str) -> dict:
     """The lessons in force on `day` (made for this day or earlier, so a replay of today never changes)."""
     q = json.loads(get_state(con, "agents_lessons") or "null")
@@ -446,7 +471,7 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
                 if (a.key, t["symbol"]) not in had:
                     msgs.append(_msg_trade(a, t, True))
                 if t["exit"] is not None:
-                    msgs.append(_msg_trade(a, t, False))
+                    msgs.append(_msg_trade(a, t, False) + loss_note(con, a.key, t))
     except Exception:
         con.rollback()  # all or nothing: the next cycle does this step again
         raise
@@ -462,7 +487,8 @@ def report(con, cfg: dict, now: datetime, say=lambda text: None) -> str | None:
     Empty text = the agents didn't run today (a holiday)."""
     day = now.date().isoformat()
     for t in settle(con, cfg, now):
-        say(_msg_trade(BY_KEY[t["agent"]], t, False) + ("" if t["day"] == day else f" ({t['day']})"))
+        say(_msg_trade(BY_KEY[t["agent"]], t, False) + ("" if t["day"] == day else f" ({t['day']})")
+            + loss_note(con, t["agent"], t))
     waiting = con.execute("SELECT COUNT(*) FROM agent_trades WHERE mode='live' AND day=? AND exit IS NULL", (day,)).fetchone()[0]
     if waiting and now.time() < dtime(20, 0):
         return None

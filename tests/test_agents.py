@@ -320,6 +320,14 @@ class Learning(unittest.TestCase):
         self.assertTrue(any("market down" in w for w in les["why"]))
         self.assertTrue(any("'stop'" in w for w in les["why"]))
         self.assertEqual(agents.learn(con, "2026-10-01")["breakout"]["trades"], 0)  # never learns from the future
+        # each loss is explained on its own: the conditions when bought, and how earlier trades did under the worst one
+        loss = {"pnl": -50.0, "context": {"time": "9:30-10:30", "market": "market down", "move": "up 0-2%",
+                                          "volume": "volume below 2x"}}
+        note = agents.loss_note(con, "breakout", loss)
+        self.assertIn("market down", note)
+        self.assertIn("30 trades, 0% won", note)
+        self.assertEqual(agents.loss_note(con, "breakout", {**loss, "pnl": 20.0}), "")
+        self.assertEqual(agents.loss_note(con, "breakout", {**loss, "context": None}), "")
 
 
 if __name__ == "__main__":
