@@ -262,6 +262,32 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(len(out["trades"]), 2)
         self.assertEqual(sum(a["pnl"] for a in out["all_time"]), 18.5)    # the open trade isn't counted yet
 
+    def test_trades_page_gets_each_buy_and_sell_time_and_that_days_prices(self):
+        import json, os, tempfile
+        from screener import db, intraday, web
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        con = db.connect(os.path.join(d.name, "t.db"))
+        self.addCleanup(con.close)
+        agents.save(con, "2026-12-04", "breakout", [
+            {"symbol": "A", "qty": 10, "entry": 100.0, "entry_time": "09:40", "exit": 98.0, "exit_time": "10:05",
+             "reason": "stop", "pnl": -21.5, "stop": 98.5, "target": 103.0,
+             "context": {"time": "9:30-10:30", "market": "market up", "move": "up 2%+", "volume": "volume below 2x"}},
+            {"symbol": "B", "qty": 5, "entry": 200.0, "entry_time": "11:00", "exit": None, "exit_time": None,
+             "reason": "open", "pnl": None}], "live")
+        idx = pd.to_datetime(["2026-12-03 15:25", "2026-12-04 09:15", "2026-12-04 09:20"])
+        intraday.save_bars(con, {"A": pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": [7.0, 99.0, 99.5],
+                                                    "volume": 1.0}, index=idx)})
+        out = json.loads(json.dumps(web.trades(con, "2026-12-04"), allow_nan=False))
+        self.assertEqual(out["day"], "2026-12-04")
+        a, b = out["trades"]
+        self.assertEqual((a["entry_time"], a["exit_time"], a["reason"], a["stop"]), ("09:40", "10:05", "stop", 98.5))
+        self.assertEqual(a["context"]["market"], "market up")
+        self.assertIsNone(b["exit_time"])                                   # still open
+        self.assertEqual(out["bars"]["A"], [["09:15", 99.0], ["09:20", 99.5]])  # only that day's prices
+        self.assertEqual(out["bars"].get("B"), None)
+        self.assertEqual(web.trades(con, "2030-01-01")["day"], "2026-12-04")   # unknown day: the latest
+
 
     def test_served_over_http_fast_read_only_and_with_errors_shown(self):
         import json, os, socket, tempfile, threading, time, urllib.error, urllib.request
@@ -282,7 +308,9 @@ class Dashboard(unittest.TestCase):
                 break
             except OSError:
                 time.sleep(0.1)
-        self.assertIn(b"Agents Trading Desk", page)
+        self.assertIn(b"Agent trades", page)                            # the new page
+        self.assertIn(b"Agents Trading Desk", get("/old").read())        # the old one stays reachable
+        self.assertEqual(json.load(get("/api/trades"))["trades"], [])
         w = db.connect(cfg["data"]["db_path"])
         self.addCleanup(w.close)
         w.execute("BEGIN IMMEDIATE")                                     # the bot is in the middle of writing...

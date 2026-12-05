@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent trades</title>
+<style>
+:root {
+  --bg: #f6f5f1; --card: #ffffff; --line: #e4e1d8; --text: #1d1c19; --muted: #6b6960; --faint: #a3a097;
+  --up: #1f7a4d; --up-bg: #e3f2e9; --down: #b3372b; --down-bg: #f8e3e0; --open: #2a62b8; --open-bg: #e2ebf8;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141412; --card: #1d1d1a; --line: #33322e; --text: #ecebe6; --muted: #a3a097; --faint: #6b6960;
+    --up: #5cc48f; --up-bg: #183526; --down: #f07a6c; --down-bg: #3d1f1b; --open: #7aa7ec; --open-bg: #1c2a40;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 980px; margin: 0 auto; padding: 16px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-bottom: 16px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0; flex: 1 1 auto; }
+h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 24px 0 8px; }
+.status { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.dot.live { background: var(--up); box-shadow: 0 0 0 3px var(--up-bg); }
+.daynav { display: flex; align-items: center; gap: 4px; }
+.daynav button, .daynav select { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--line); border-radius: 8px; height: 36px; padding: 0 10px; cursor: pointer; }
+.daynav button:disabled { opacity: .35; cursor: default; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.card .name { font-size: 13px; color: var(--muted); }
+.card .pnl { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.card .sub { font-size: 12px; color: var(--muted); }
+.pos { color: var(--up); } .neg { color: var(--down); } .opn { color: var(--open); }
+.panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+svg { display: block; width: 100%; height: auto; font-family: inherit; }
+svg text { fill: var(--muted); font-size: 11px; }
+.trade { cursor: pointer; }
+.trade:hover .bar, .trade.sel .bar { stroke-width: 7; }
+.trade.sel text.sym { fill: var(--text); font-weight: 600; }
+.detail-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 16px; align-items: baseline; }
+.detail-head b { font-size: 18px; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 10px 0; font-size: 13px; }
+.facts div span { display: block; color: var(--muted); font-size: 12px; }
+.tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--line); color: var(--muted); margin: 2px 4px 2px 0; }
+.feed { list-style: none; margin: 0; padding: 0; }
+.feed li { display: grid; grid-template-columns: 52px 54px 1fr auto; gap: 8px; align-items: baseline; padding: 9px 4px; border-bottom: 1px solid var(--line); cursor: pointer; font-size: 14px; }
+.feed li:last-child { border-bottom: 0; }
+.feed li:hover { background: var(--bg); }
+.feed .t { font-family: var(--mono); font-size: 13px; color: var(--muted); }
+.badge { font-size: 11px; font-weight: 600; text-align: center; padding: 2px 0; border-radius: 6px; }
+.badge.buy { background: var(--open-bg); color: var(--open); }
+.badge.sell.pos { background: var(--up-bg); } .badge.sell.neg { background: var(--down-bg); }
+.feed .money { font-variant-numeric: tabular-nums; font-weight: 600; }
+.empty { color: var(--muted); padding: 24px 8px; text-align: center; }
+@media (max-width: 520px) {
+  main { padding: 12px; }
+  .feed li { grid-template-columns: 40px 40px 1fr; gap: 2px 8px; font-size: 13px; }
+  .feed .money { grid-column: 3; }
+  .badge { font-size: 10px; }
+}
+.note { font-size: 12px; color: var(--faint); margin-top: 20px; }
+.err { background: var(--down-bg); color: var(--down); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; display: none; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Agent trades</h1>
+    <div class="status"><span class="dot" id="dot"></span><span id="status">Loading…</span></div>
+    <div class="daynav">
+      <button id="prev" aria-label="Earlier day">‹</button>
+      <select id="day" aria-label="Day"></select>
+      <button id="next" aria-label="Later day">›</button>
+    </div>
+  </header>
+  <div class="err" id="err"></div>
+
+  <div class="cards" id="cards"></div>
+
+  <h2>When they bought and sold</h2>
+  <div class="panel"><svg id="timeline" role="img" aria-label="Time line of the day's trades"></svg></div>
+
+  <h2 id="detail-title">Trade</h2>
+  <div class="panel" id="detail"><div class="empty">Tap a trade on the time line or in the list.</div></div>
+
+  <h2>Minute by minute</h2>
+  <div class="panel"><ul class="feed" id="feed"></ul></div>
+
+  <p class="note">Paper money only, after charges. A time is the 5-minute candle the agent acted on; the bot acts a few
+    minutes after that candle closes. Price lines are filled in after the market closes.</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const OPEN = 9 * 60 + 15, CLOSE = 15 * 60 + 30;
+let D = null, sel = null, timer = null;
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const mins = hm => { const [h, m] = hm.split(":").map(Number); return h * 60 + m; };
+const inr = (v, sign) => (v == null ? "–" : (sign && v > 0 ? "+" : v < 0 ? "−" : "") + "₹" +
+  Math.abs(v).toLocaleString("en-IN", {minimumFractionDigits: 2, maximumFractionDigits: 2}));
+const px = v => v == null ? "–" : "₹" + v.toLocaleString("en-IN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const cls = v => v == null ? "opn" : v > 0 ? "pos" : v < 0 ? "neg" : "";
+const nice = d => new Date(d + "T00:00:00").toLocaleDateString("en-IN", {weekday: "short", day: "numeric", month: "short", year: "numeric"});
+const name = k => (D.agents.find(a => a.key === k) || {name: k}).name;
+const reasons = {stop: "hit its stop", target: "hit its target", "closed 3:10": "closed at 3:10", "closed 3:15": "closed at 3:15",
+                 "stop (gap)": "opened below its stop", "square-off 3:10": "closed at 3:10"};
+
+async function load(day) {
+  try {
+    const r = await fetch("/api/trades" + (day ? "?day=" + encodeURIComponent(day) : ""), {credentials: "same-origin", cache: "no-store"});
+    if (!r.ok) throw new Error(r.status === 403 ? "Open this page from the link the bot sent on Telegram." : "The server couldn't read the data (" + r.status + "). Retrying in a minute.");
+    D = await r.json();
+    $("err").style.display = "none";
+    if (sel && !D.trades.some(t => key(t) === sel)) sel = null;
+    render();
+  } catch (e) {
+    $("err").textContent = e.message.includes("fetch") ? "No connection to the bot. Retrying in a minute." : e.message;
+    $("err").style.display = "block";
+  }
+  clearTimeout(timer);
+  timer = setTimeout(() => load(D && D.day !== D.days[0] ? D.day : null), D && D.market_open && D.day === D.days[0] ? 60000 : 300000);
+}
+
+const key = t => t.agent + "|" + t.symbol + "|" + t.entry_time;
+// draw in screen pixels, so text stays readable on a phone instead of a wide picture shrunk to fit
+const width = () => Math.max(300, $("timeline").parentElement.clientWidth - 26);
+let lastW = 0;
+window.addEventListener("resize", () => { if (D && Math.abs(width() - lastW) > 20) { lastW = width(); renderTimeline(); renderDetail(); } });
+
+function render() {
+  const latest = D.days[0], i = D.days.indexOf(D.day);
+  $("day").innerHTML = D.days.map(d => `<option value="${d}"${d === D.day ? " selected" : ""}>${nice(d)}</option>`).join("") || `<option>${nice(D.day)}</option>`;
+  $("prev").disabled = i < 0 || i >= D.days.length - 1;
+  $("next").disabled = i <= 0;
+  const upd = D.last_cycle ? new Date(D.last_cycle).toLocaleTimeString("en-IN", {hour: "2-digit", minute: "2-digit"}) : null;
+  $("dot").className = "dot" + (D.market_open ? " live" : "");
+  $("status").textContent = D.market_open ? `Market open · last check ${upd || "–"} · refreshes every minute`
+    : "Market closed" + (upd ? ` · last check ${new Date(D.last_cycle).toLocaleDateString("en-IN", {day: "numeric", month: "short"})} ${upd}` : "");
+  renderCards(); renderTimeline(); renderFeed(); renderDetail();
+}
+
+function renderCards() {
+  const keys = [...new Set([...D.agents.filter(a => a.active).map(a => a.key), ...D.trades.map(t => t.agent)])];
+  const sum = ts => ts.reduce((s, t) => s + (t.pnl || 0), 0);
+  const card = (label, ts) => {
+    const done = ts.filter(t => t.pnl != null), won = done.filter(t => t.pnl > 0).length, open = ts.length - done.length;
+    return `<div class="card"><div class="name">${esc(label)}</div>
+      <div class="pnl ${cls(done.length ? sum(done) : 0)}">${done.length ? inr(sum(done), true) : "₹0.00"}</div>
+      <div class="sub">${ts.length} trade${ts.length === 1 ? "" : "s"}${done.length ? ` · ${won} won` : ""}${open ? ` · <span class="opn">${open} open</span>` : ""}</div></div>`;
+  };
+  $("cards").innerHTML = keys.map(k => card(name(k), D.trades.filter(t => t.agent === k))).join("") + card("Total", D.trades);
+}
+
+function renderTimeline() {
+  const svg = $("timeline"), lanes = [...new Set(D.trades.map(t => t.agent))];
+  const rowH = 30, pad = 10, laneH = ag => pad * 2 + D.trades.filter(t => t.agent === ag).length * rowH;
+  const W = width(), narrow = W < 600, L = narrow ? 70 : 112, R = 16, top = 26;
+  const H = top + (lanes.length ? lanes.reduce((s, ag) => s + laneH(ag), 0) : 60) + 8;
+  const x = m => L + (Math.min(Math.max(m, OPEN), CLOSE) - OPEN) / (CLOSE - OPEN) * (W - L - R);
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  let s = "";
+  for (let h = 10; h <= 15; h++) {
+    s += `<line x1="${x(h * 60)}" x2="${x(h * 60)}" y1="${top - 6}" y2="${H - 6}" stroke="var(--line)"/>` +
+         `<text x="${x(h * 60)}" y="${top - 12}" text-anchor="middle">${h > 12 ? h - 12 : h}:00</text>`;
+  }
+  if (!narrow) s += `<text x="${x(OPEN)}" y="${top - 12}" text-anchor="start">9:15</text>`;
+  if (!lanes.length) s += `<text x="${W / 2}" y="${top + 34}" text-anchor="middle">No trades on this day.</text>`;
+  const nowM = (() => { const n = new Date(D.now); return n.getHours() * 60 + n.getMinutes(); })();
+  const today = D.market_open && D.day === D.days[0];
+  if (today) s += `<line x1="${x(nowM)}" x2="${x(nowM)}" y1="${top - 6}" y2="${H - 6}" stroke="var(--open)" stroke-dasharray="3 3"/>`;
+  let y0 = top;
+  lanes.forEach((ag, li) => {
+    const ts = D.trades.filter(t => t.agent === ag), h = laneH(ag);
+    s += `<text x="0" y="${y0 + h / 2 + 4}" style="fill:var(--text);font-size:12px;font-weight:600">${esc(narrow ? name(ag).split(" ")[0] : name(ag))}</text>`;
+    if (li) s += `<line x1="0" x2="${W}" y1="${y0}" y2="${y0}" stroke="var(--line)"/>`;
+    const base = y0;
+    y0 += h;
+    ts.forEach((t, j) => {  // one row per trade: labels of trades bought at the same minute never overlap
+      const y = base + pad + j * rowH + 22, a = x(mins(t.entry_time));
+      const open = t.exit_time == null, b = open ? x(today ? nowM : CLOSE) : x(mins(t.exit_time));
+      const col = open ? "var(--open)" : t.pnl >= 0 ? "var(--up)" : "var(--down)";
+      s += `<g class="trade${key(t) === sel ? " sel" : ""}" data-k="${esc(key(t))}">
+        <line class="bar" x1="${a}" x2="${Math.max(b, a + 2)}" y1="${y}" y2="${y}" stroke="${col}" stroke-width="5" stroke-linecap="round"${open ? ' stroke-dasharray="6 4"' : ""}/>
+        <circle cx="${a}" cy="${y}" r="5" fill="var(--card)" stroke="${col}" stroke-width="2.5"/>
+        ${open ? "" : `<circle cx="${b}" cy="${y}" r="5" fill="${col}"/>`}
+        <text class="sym" x="${a}" y="${y - 9}">${esc(t.symbol)}${open ? " · open" : " " + inr(t.pnl, true)}</text>
+        <rect x="${a - 8}" y="${y - 22}" width="${Math.max(b - a, 60) + 16}" height="32" fill="transparent"/></g>`;
+    });
+  });
+  svg.innerHTML = s;
+  svg.querySelectorAll(".trade").forEach(g => g.onclick = () => pick(g.dataset.k));
+}
+
+function renderFeed() {
+  const ev = [];
+  D.trades.forEach(t => {
+    ev.push({t: t.entry_time, kind: "buy", tr: t});
+    if (t.exit_time) ev.push({t: t.exit_time, kind: "sell", tr: t});
+  });
+  ev.sort((a, b) => a.t.localeCompare(b.t) || (a.kind === "sell" ? -1 : 1));
+  $("feed").innerHTML = ev.length ? ev.map(e => {
+    const t = e.tr;
+    const what = e.kind === "buy"
+      ? `<b>${esc(name(t.agent))}</b> bought ${t.qty} <b>${esc(t.symbol)}</b> @ ${px(t.entry)}`
+      : `<b>${esc(name(t.agent))}</b> sold <b>${esc(t.symbol)}</b> @ ${px(t.exit)} · ${esc(reasons[t.reason] || t.reason)}`;
+    const money = e.kind === "buy" ? `<span class="money" style="color:var(--muted)">${inr(t.qty * t.entry)}</span>`
+      : `<span class="money ${cls(t.pnl)}">${inr(t.pnl, true)}</span>`;
+    return `<li data-k="${esc(key(t))}"><span class="t">${e.t}</span>
+      <span class="badge ${e.kind}${e.kind === "sell" ? " " + cls(t.pnl) : ""}">${e.kind === "buy" ? "BUY" : "SELL"}</span>
+      <span>${what}</span>${money}</li>`;
+  }).join("") : `<li class="empty" style="display:block">No trades on this day.</li>`;
+  $("feed").querySelectorAll("li[data-k]").forEach(li => li.onclick = () => pick(li.dataset.k, true));
+}
+
+function pick(k, scroll) {
+  sel = k; renderTimeline(); renderDetail();
+  if (scroll) $("detail-title").scrollIntoView({behavior: "smooth", block: "start"});
+}
+
+function renderDetail() {
+  const t = D.trades.find(x => key(x) === sel);
+  if (!t) {
+    $("detail-title").textContent = "Trade";
+    $("detail").innerHTML = `<div class="empty">Tap a trade on the time line or in the list.</div>`;
+    return;
+  }
+  $("detail-title").textContent = `${name(t.agent)} · ${t.symbol}`;
+  const open = t.exit_time == null;
+  const ctx = t.context ? Object.values(t.context).map(v => `<span class="tag">${esc(v)}</span>`).join("") : "";
+  $("detail").innerHTML = `
+    <div class="detail-head"><b>${esc(t.symbol)}</b>
+      <span class="pnl ${cls(t.pnl)}" style="font-size:20px;font-weight:600">${open ? "Still open" : inr(t.pnl, true) + " after charges"}</span></div>
+    <div class="facts">
+      <div><span>Bought</span>${t.qty} @ ${px(t.entry)} at ${t.entry_time}</div>
+      <div><span>Sold</span>${open ? "–" : `${px(t.exit)} at ${t.exit_time}`}</div>
+      <div><span>Why it sold</span>${open ? "–" : esc(reasons[t.reason] || t.reason)}</div>
+      <div><span>Stop / target</span>${px(t.stop || null)} / ${px(t.target || null)}</div>
+      <div><span>Money used</span>${inr(t.qty * t.entry)}</div>
+      <div><span>Held for</span>${open ? "–" : (mins(t.exit_time) - mins(t.entry_time)) + " min"}</div>
+    </div>
+    ${ctx ? `<div style="font-size:12px;color:var(--muted);margin-bottom:6px">Conditions when it bought</div>${ctx}` : ""}
+    ${chart(t)}`;
+}
+
+function chart(t) {
+  const bars = D.bars[t.symbol];
+  if (!bars || bars.length < 2) return `<div class="empty">The price line for ${esc(t.symbol)} appears after the market closes.</div>`;
+  const W = width(), H = W < 600 ? 200 : 240, L = 64, R = 12, T = 14, B = 26;
+  const levels = [t.entry, t.exit, t.stop, t.target].filter(v => v);
+  const lo = Math.min(...bars.map(b => b[1]), ...levels), hi = Math.max(...bars.map(b => b[1]), ...levels), pad = (hi - lo) * .08 || 1;
+  const x = m => L + (Math.min(Math.max(m, OPEN), CLOSE) - OPEN) / (CLOSE - OPEN) * (W - L - R);
+  const y = v => T + (hi + pad - v) / (hi - lo + 2 * pad) * (H - T - B);
+  let s = "";
+  [lo, (lo + hi) / 2, hi].forEach(v => s += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/>
+    <text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${v.toFixed(2)}</text>`);
+  for (let h = 10; h <= 15; h++) s += `<text x="${x(h * 60)}" y="${H - 6}" text-anchor="middle">${h > 12 ? h - 12 : h}:00</text>`;
+  const a = x(mins(t.entry_time)), b = t.exit_time ? x(mins(t.exit_time)) : null;
+  s += `<rect x="${a}" y="${T}" width="${(b ?? x(CLOSE)) - a}" height="${H - T - B}" fill="${t.pnl == null ? "var(--open-bg)" : t.pnl >= 0 ? "var(--up-bg)" : "var(--down-bg)"}" opacity=".6"/>`;
+  if (t.stop) s += `<line x1="${L}" x2="${W - R}" y1="${y(t.stop)}" y2="${y(t.stop)}" stroke="var(--down)" stroke-dasharray="5 4"/><text x="${W - R}" y="${y(t.stop) - 4}" text-anchor="end" style="fill:var(--down)">stop</text>`;
+  if (t.target) s += `<line x1="${L}" x2="${W - R}" y1="${y(t.target)}" y2="${y(t.target)}" stroke="var(--up)" stroke-dasharray="5 4"/><text x="${W - R}" y="${y(t.target) - 4}" text-anchor="end" style="fill:var(--up)">target</text>`;
+  s += `<polyline fill="none" stroke="var(--text)" stroke-width="1.6" points="${bars.map(p => x(mins(p[0])) + "," + y(p[1])).join(" ")}"/>`;
+  s += `<circle cx="${a}" cy="${y(t.entry)}" r="6" fill="var(--card)" stroke="var(--open)" stroke-width="3"/><text x="${a + 9}" y="${y(t.entry) + 16}" style="fill:var(--open);font-weight:600">BUY ${t.entry_time}</text>`;
+  if (b != null) s += `<circle cx="${b}" cy="${y(t.exit)}" r="6" fill="${t.pnl >= 0 ? "var(--up)" : "var(--down)"}"/><text x="${b + 9}" y="${y(t.exit) - 8}" style="fill:${t.pnl >= 0 ? "var(--up)" : "var(--down)"};font-weight:600">SELL ${t.exit_time}</text>`;
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Price of ${esc(t.symbol)} that day with the buy and sell">${s}</svg>`;
+}
+
+$("day").onchange = e => load(e.target.value);
+$("prev").onclick = () => load(D.days[D.days.indexOf(D.day) + 1]);
+$("next").onclick = () => load(D.days[D.days.indexOf(D.day) - 1]);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && D) load(D.day === D.days[0] ? null : D.day); });
+load(null);
+</script>
+</body>
+</html>
