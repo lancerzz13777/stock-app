@@ -33,10 +33,10 @@ class Agents(unittest.TestCase):
     def run_agent(self, key, bars, picks=()):
         return agents.run_day(agents.BY_KEY[key], agents.prepare(bars, DAY), set(picks), self.cfg)
 
-    def test_quant_bot_never_spends_more_than_10000_and_closes_at_315(self):
+    def test_quant_bot_never_spends_more_than_its_cap_and_closes_at_315(self):
         bars = {f"S{i}": two_days([100.0 + 0.01 * k for k in range(75)]) for i in range(6)}
         trades = self.run_agent("quant", bars, picks=bars)
-        self.assertEqual(len(trades), 4)                                    # its 4-trade limit
+        self.assertEqual(len(trades), agents.BY_KEY["quant"].max_trades)
         self.assertLessEqual(sum(t["qty"] * t["entry"] for t in trades), agents.BY_KEY["quant"].cap)
         self.assertTrue(all(t["reason"] == "closed 3:10" and t["exit_time"] == "15:10" for t in trades))
 
@@ -45,7 +45,7 @@ class Agents(unittest.TestCase):
         trades = self.run_agent("quant", {"X": two_days(path)}, picks={"X"})
         self.assertEqual(trades[0]["reason"], "stop")
         self.assertLess(trades[0]["pnl"], 0)
-        self.assertGreater(trades[0]["pnl"], -2500 * 0.02)                  # ~1.5% of Rs 2,500 plus charges
+        self.assertGreater(trades[0]["pnl"], -agents.BY_KEY["quant"].per_trade * 0.02)  # ~1.5% of a trade plus charges
 
     def test_breakout_needs_volume_and_a_range_break(self):
         flat = two_days([100.0] * 75)
@@ -87,6 +87,28 @@ class LiveMessages(unittest.TestCase):
         from screener import intraday
         h, m = map(int, hm.split(":"))
         return agents.report(self.con, self.cfg, datetime(2026, 11, 20, h, m, tzinfo=intraday.IST))
+
+    def test_the_week_pot_stops_buying_at_its_limits_says_so_once_and_never_uses_more_than_it_has(self):
+        w = load_config()["agents"]["week"]
+        self.assertLessEqual(sum(a.cap for a in agents.AGENTS), w["money"] - w["stop_loss"])
+        self.cfg = {**self.cfg, "agents": {**self.cfg["agents"], "week": {**w, "start": "2026-11-09"}}}  # weeks 9-15, 16-22 Nov
+        agents.ensure(self.con)
+        add = lambda day, pnl: self.con.execute("INSERT INTO agent_trades (day, agent, symbol, mode, pnl, exit) "
+                                                "VALUES (?, 'quant', ?, 'live', ?, 1)", (day, f"P{day}", pnl))
+        add("2026-11-13", -500)                                         # last week: a fresh pot now
+        add("2026-11-18", 160)                                          # this week: up Rs 160, profit locked
+        self.bars = {"X": two_days([100.0 + 0.01 * k for k in range(75)])}
+        msgs = self.at("09:35")
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("profit locked", msgs[0])
+        self.assertNotIn("X", [r[1] for r in self.rows()])               # nothing bought
+        self.assertEqual(self.at("09:40"), [])                          # said once
+        self.con.execute("UPDATE agent_trades SET pnl=-310 WHERE day='2026-11-18'")
+        wk = agents.week(self.con, self.cfg, "2026-11-20")
+        self.assertEqual((wk["start"], wk["end"], wk["pnl"], wk["stop"]), ("2026-11-16", "2026-11-22", -310, "down"))
+        self.con.execute("UPDATE agent_trades SET pnl=-299 WHERE day='2026-11-18'")
+        self.assertIsNone(agents.week(self.con, self.cfg, "2026-11-20")["stop"])  # inside the limits: it trades
+        self.assertIsNone(agents.week(self.con, self.cfg, "2026-11-08"))   # before the pot starts
 
     def test_each_trade_is_announced_once_even_after_a_restart(self):
         self.bars = {"X": two_days([100.0 + 0.01 * k for k in range(75)])}

@@ -161,3 +161,19 @@ Four best-evidence strategies, rules fixed before any result (`python research/e
 | 6 | Pairs / stat-arb on sector pairs (needs shorting, so F&O paper only) | researched 22 Nov 2026: no edge, not built |
 | 7 | Better quant fund: next-morning prices, weekly scorecard, sector-relative ranking tested | done 23 Nov 2026 (sector-relative not used: lost on the choosing years) |
 | 8 | Insider-buying signal (NSE insider filings since 2019) | researched 23 Nov 2026: worked 2019-22, gone since; not used |
+
+## One ₹10,000 pot a week (10 Dec 2026)
+Ayush: "reset the fund, not the memory… from today all you have is 10,000 rupees… make a profit in a week."
+- **All money = ₹10,000 a week for the two agents.** Breakout up to ₹3,300 a trade and ₹6,600 at once (3 a day);
+  Quant up to ₹1,500 a trade and ₹3,000 at once (2 a day). Caps add up to ₹9,600, so even after the loss limit
+  they never use more than the pot holds. Weeks run Thu–Wed from 10 Dec; each week starts a fresh ₹10,000.
+- **Stop when ahead, stop when behind:** the week's closed trades up ₹150 → no new trades until next week
+  (profit kept); down ₹300 → the same. With no real edge (none is proven yet: Breakout −₹309, Quant −₹30 since
+  30 Nov) this makes a profitable week about 2 in 3, but a losing week loses ~₹300 instead of ~₹150:
+  it raises the chance of a profit, not the average profit. No rule can promise a profit in a week.
+- **Memory kept:** lessons, size cuts and avoid rules carry on unchanged.
+- **The ₹10 lakh paper fund is paused** (`fund.enabled: false`). Its holdings, trades and daily values were copied
+  to `fund_positions_archive_20261210`, `fund_trades_archive_20261210`, `fund_nav_archive_20261210` and its cash
+  to app_state `fund_archive_20261210` (₹10,15,305, +1.5% vs Nifty +0.6% since 20 Nov), then cleared.
+  Its rankings and IC checks (fund_scores, fund_ic, fund_plan) are kept for the 2027 checkpoints.
+- Reports: the 3:31 board shows the week pot; Telegram says once when a week locks or stops.

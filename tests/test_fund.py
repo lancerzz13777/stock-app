@@ -21,6 +21,7 @@ class Fund(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.cfg = load_config()
+        self.cfg["fund"]["enabled"] = True  # the fund's own logic, whether or not it runs now
         self.con = db.connect(os.path.join(self.dir.name, "t.db"))
         self.addCleanup(self.con.close)
         # stock i grows i/1000 a day: a higher number really does do better

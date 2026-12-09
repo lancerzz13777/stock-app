@@ -61,7 +61,7 @@ def data(con, day: str | None = None, cfg: dict | None = None) -> dict:
         "agents": [{"key": a.key, "name": a.name, "idea": a.idea, "tested": a.tested, "per_trade": a.per_trade,
                     "max_trades": a.max_trades, "cap": a.cap} for a in agents.AGENTS],
         "trades": trades, "daily": daily, "today": board("live", day), "all_time": board("live"),
-        "backtest": board("backtest"), "quant": q, "fund": fund.summary(con, cfg) if cfg else None,
+        "backtest": board("backtest"), "quant": q, "fund": fund.summary(con, cfg) if cfg and cfg["fund"].get("enabled") else None,
         "lessons": json.loads(get_state(con, "agents_lessons") or "null"),
     })
 

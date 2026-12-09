@@ -51,9 +51,9 @@ class Agent:
 
 AGENTS = [  # trading now
     Agent("breakout", "Breakout Bot", "Buys a break above the 9:15-9:30 range on strong volume, above VWAP; target 2x risk",
-          "the app's opening-range setup, backtested on 60 days", 10_000, 3, dtime(9, 30), dtime(13, 30), 30_000),
+          "the app's opening-range setup, backtested on 60 days", 3_300, 3, dtime(9, 30), dtime(13, 30), 6_600),
     Agent("quant", "Quant Bot", "At 9:30 buys the quant engine's top picks that trade above VWAP; stop 1.5%, out by 3:10",
-          "quant score tested monthly, not intraday", 2500, 4, dtime(9, 30), dtime(10, 0)),
+          "quant score tested monthly, not intraday", 1_500, 2, dtime(9, 30), dtime(10, 0), 3_000),
 ]
 RETIRED = [  # 23 Nov 2026: lost money in their own ~80-day backtests; kept so their past trades still show
     Agent("bounce", "Bounce Bot", "Buys a stock down 2%+ today and 1% under VWAP when a strong green candle appears; "
@@ -418,7 +418,30 @@ def _msg_trade(a: Agent, t: dict, opened: bool) -> str:
             f"<b>₹{t['pnl']:+,.2f}</b> after charges")
 
 
-def board_text(con, day: str) -> str:
+def week(con, cfg: dict, day: str) -> dict | None:
+    """This week's pot (config agents.week, from 10 Dec 2026): its 7 days, money made or lost in it by closed trades,
+    and whether buying stopped ("down": loss limit reached, "up": profit locked). None before it starts."""
+    w = (cfg.get("agents") or {}).get("week")
+    if not w or day < str(w["start"]):
+        return None
+    s0 = pd.Timestamp(str(w["start"]))
+    start = s0 + pd.Timedelta(days=7 * ((pd.Timestamp(day) - s0).days // 7))
+    start, end = start.date().isoformat(), (start + pd.Timedelta(days=6)).date().isoformat()
+    pnl = con.execute("SELECT COALESCE(SUM(pnl), 0) FROM agent_trades WHERE mode='live' AND day BETWEEN ? AND ?",
+                      (start, end)).fetchone()[0]
+    stop = "down" if pnl <= -w["stop_loss"] else "up" if pnl >= w["lock_profit"] else None
+    return {"start": start, "end": end, "money": w["money"], "pnl": pnl, "stop": stop,
+            "stop_loss": w["stop_loss"], "lock_profit": w["lock_profit"]}
+
+
+def week_line(wk: dict) -> str:
+    state = {"up": "🔒 profit locked, no new trades until next week", "down": "🛑 loss limit hit, no new trades until next week",
+             None: f"buying stops at −₹{wk['stop_loss']:,} or +₹{wk['lock_profit']:,}"}[wk["stop"]]
+    return (f"💰 <b>Week pot</b> {wk['start'][5:]}–{wk['end'][5:]}: ₹{wk['money']:,} → <b>₹{wk['money'] + wk['pnl']:,.0f}</b> "
+            f"(₹{wk['pnl']:+,.2f}) · {state}")
+
+
+def board_text(con, day: str, cfg: dict | None = None) -> str:
     lb = leaderboard(con, "live", day)
     lines = [f"🏁 <b>Agents' paper results {day}</b> (paper, after charges)"]
     for i, r in enumerate(lb.itertuples(), 1):
@@ -427,6 +450,9 @@ def board_text(con, day: str) -> str:
     tot = leaderboard(con, "live")
     if tot["days"].max() > 1:
         lines.append(f"\nAll days since {RECORD_FROM}: " + ", ".join(f"{r.agent} ₹{r.pnl:+,.0f}" for r in tot.itertuples()))
+    wk = cfg and week(con, cfg, day)
+    if wk:
+        lines.append("\n" + week_line(wk))
     q = json.loads(get_state(con, "agents_lessons") or "null")
     if q:
         lines.append("\n🧠 <b>What they learned</b> (used from the next trading day)")
@@ -461,6 +487,11 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
     can_sell = lambda s, t: t.strftime("%H:%M") > seen.get(s, "")
     can_buy = lambda s, t: can_sell(s, t) and t == today[s].index[-1] and t >= naive - MAX_AGE
     lessons, msgs = lessons_for(con, day), []
+    wk = week(con, cfg, day)
+    if wk and wk["stop"]:
+        can_buy = lambda s, t: False  # the week's pot hit its loss limit or locked its profit: exits only
+        if not get_state(con, f"agents_week_stop:{wk['start']}"):
+            msgs.append(week_line(wk))  # once: the note is saved with this cycle's state below
     had = {(a.key, t["symbol"]) for a in AGENTS for t in book(con, day, a.key)}
     try:
         # take the write lock before reading the book: if another job saves in between, SQLite refuses ours at once
@@ -476,7 +507,8 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
         con.rollback()  # all or nothing: the next cycle does this step again
         raise
     for k, v in ((key, json.dumps(seen | {s: df.index[-1].strftime("%H:%M") for s, df in today.items()})),
-                 ("agents_last_cycle", now.isoformat())):
+                 ("agents_last_cycle", now.isoformat()),
+                 *([(f"agents_week_stop:{wk['start']}", now.isoformat())] if wk and wk["stop"] else [])):
         con.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (k, v))
     con.commit()  # the trades and what was seen are saved together: a crash can't keep one without the other
     return msgs
@@ -496,7 +528,7 @@ def report(con, cfg: dict, now: datetime, say=lambda text: None) -> str | None:
     if not traded and (get_state(con, "agents_last_cycle") or "")[:10] != day:
         return ""
     set_state(con, "agents_lessons", json.dumps(learn(con, (now + timedelta(days=1)).date().isoformat())))
-    return board_text(con, day) + (f"\n⚠️ {waiting} trade(s) still open: no candles to close them with yet." if waiting else "")
+    return board_text(con, day, cfg) + (f"\n⚠️ {waiting} trade(s) still open: no candles to close them with yet." if waiting else "")
 
 
 def quant_picks(con, cfg: dict) -> set:
