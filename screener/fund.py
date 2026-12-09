@@ -184,6 +184,29 @@ def mark(con, cfg: dict, day: str) -> None:
     con.commit()
 
 
+def fill_gaps(con, cfg: dict, today: str) -> list[str]:
+    """Values the fund on market days it missed (the server was off) at those days' closes. Only from the day of its
+    last trade on, so today's holdings and cash were that day's too, and only if no holding is 40%+ away from its
+    latest price (a split since then would make today's share count wrong for that day's price)."""
+    first = con.execute("SELECT MIN(date) FROM fund_nav").fetchone()[0]
+    if not first:
+        return []
+    traded = con.execute("SELECT MAX(date) FROM fund_trades").fetchone()[0] or ""
+    pos, done = _positions(con), []
+    now = {s: _close_of(con, s, today) for s in pos}
+    for (d,) in con.execute("SELECT date FROM prices WHERE symbol='^NSEI' AND date > ? AND date < ? AND date >= ? "
+                            "AND date NOT IN (SELECT date FROM fund_nav) ORDER BY date", (first, today, traded)).fetchall():
+        px = {s: _close_of(con, s, d) for s in pos}
+        if any(not px[s] or not now[s] or abs(px[s] / now[s] - 1) > 0.4 for s in pos):
+            continue
+        nifty = con.execute("SELECT close FROM prices WHERE symbol='^NSEI' AND date=?", (d,)).fetchone()[0]
+        con.execute("INSERT INTO fund_nav VALUES (?,?,?,?)",
+                    (d, _cash(con, cfg) + sum(q * px[s] for s, (q, _) in pos.items()), _cash(con, cfg), nifty))
+        done.append(d)
+    con.commit()
+    return done
+
+
 def summary(con, cfg: dict) -> dict:
     nav = pd.read_sql_query("SELECT date, nav, nifty FROM fund_nav ORDER BY date", con)
     start = float(cfg["fund"]["capital"])
@@ -229,6 +252,7 @@ def evening(con, cfg: dict, day: str) -> str | None:
         else:
             waiting = plan["as_of"] if plan else "never"
     mark(con, cfg, day)
+    fill_gaps(con, cfg, day)
     s = summary(con, cfg)
     line = (f"📈 <b>Paper fund</b>: ₹{s['nav']:,.0f} ({s['fund_pct']:+.1f}%)"
             + (f" vs Nifty {s['nifty_pct']:+.1f}%" if s["nifty_pct"] is not None else "") + f" since {s['since']}")

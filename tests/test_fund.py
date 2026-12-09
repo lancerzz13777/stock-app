@@ -105,6 +105,19 @@ class Fund(unittest.TestCase):
         h = [x for x in fund.summary(self.con, self.cfg)["holdings"] if x["symbol"] == s]
         self.assertEqual(h[0]["price"], 1.0)
 
+    def test_days_missed_while_the_server_was_off_are_filled_in_when_nothing_traded_since(self):
+        fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
+        fund.mark(self.con, self.cfg, DAYS[1])
+        fund.mark(self.con, self.cfg, DAYS[5])                         # off on DAYS[2..4]
+        self.con.execute("INSERT INTO fund_trades VALUES (?, 'X', 'BUY', 0, 0, 0)", (DAYS[3],))  # it traded on DAYS[3]
+        self.assertEqual(fund.fill_gaps(self.con, self.cfg, DAYS[6]), [DAYS[3], DAYS[4]])  # DAYS[2] had other holdings
+        nav = dict(self.con.execute("SELECT date, nav FROM fund_nav").fetchall())
+        self.assertTrue(nav[DAYS[1]] < nav[DAYS[3]] < nav[DAYS[4]] < nav[DAYS[5]])  # the stocks rise every day
+        self.assertEqual(fund.fill_gaps(self.con, self.cfg, DAYS[6]), [])   # once
+        self.con.execute("DELETE FROM fund_trades")                     # a split since the missed day: not filled
+        self.con.execute("UPDATE prices SET close = close / 5 WHERE symbol=? AND date>=?", (STOCKS[-1], DAYS[5]))
+        self.assertEqual(fund.fill_gaps(self.con, self.cfg, DAYS[6]), [])
+
     def test_the_dashboard_never_reads_the_whole_price_table(self):
         fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
         seen = []
