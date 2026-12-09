@@ -176,8 +176,9 @@ def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8050) -> None:
     def answer(day, path="/api"):
         """A page's data as JSON, read-only; asked again within 10 seconds (several tabs), the same answer is sent."""
         k = (path, day)
-        if k in recent and time.time() - recent[k][0] < 10:
-            return recent[k][1]
+        hit = recent.get(k)  # one read: another visit may clear the cache between a check and a lookup
+        if hit and time.time() - hit[0] < 10:
+            return hit[1]
         c = sqlite3.connect(Path(cfg["data"]["db_path"]).as_uri() + "?mode=ro", uri=True, timeout=20)
         try:
             body = json.dumps(trades(c, day) if path == "/api/trades" else data(c, day, cfg)).encode()
