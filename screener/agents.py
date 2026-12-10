@@ -51,7 +51,7 @@ class Agent:
 
 AGENTS = [  # trading now
     Agent("breakout", "Breakout Bot", "Buys a break above the 9:15-9:30 range on strong volume, above VWAP; target 2x risk",
-          "the app's opening-range setup, backtested on 60 days", 3_300, 3, dtime(9, 30), dtime(13, 30), 6_600),
+          "opening-range breakout, stop up to 2%, target 2x risk; backtested on ~90 days", 3_300, 3, dtime(9, 30), dtime(13, 30), 6_600),
     Agent("quant", "Quant Bot", "At 9:30 buys the quant engine's top picks that trade above VWAP; stop 1.5%, out by 3:10",
           "quant score tested monthly, not intraday", 1_500, 2, dtime(9, 30), dtime(10, 0), 3_000),
 ]
@@ -201,7 +201,9 @@ def wants(agent: Agent, r: pd.Series, picks: set) -> dict | None:
     c = r["close"]
     if agent.key == "breakout":
         if r["strong"] and c > r["or_high"] >= r["prev_close"] and c > r["vwap"]:
-            risk = _bounded(c, c - r["or_low"], 0.003, 0.01)
+            # stop up to 2% (was 1%): on 94 days of 5-min bars the 1% stop was cut short too often
+            # (net -671, both halves losing); 2% made it +443, up in the older AND newer half. target stays 2x risk.
+            risk = _bounded(c, c - r["or_low"], 0.003, 0.02)
             return {"stop": c - risk, "target": c + 2 * risk, "trail": None}
     elif agent.key == "bounce":
         if r["chg"] <= -0.02 and c < r["vwap"] * 0.99 and c > r["open"] and r["volume"] >= 1.2 * r["vol_avg"]:
@@ -278,9 +280,10 @@ def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: di
             if len(done) + len(open_) >= agent.max_trades:
                 break
             entry = r["close"] * (1 + SLIPPAGE)
-            qty = math.floor(min(agent.per_trade * size, cash) / entry)
-            if qty < 1:
-                continue
+            budget = min(agent.per_trade * size, cash)
+            qty = math.floor(budget / entry)
+            if qty < 1 or qty * entry < agent.per_trade * size * 0.5:
+                continue  # skip a leftover-cash trade too small to beat its charges
             cash -= qty * entry
             open_[s] = {"symbol": s, "qty": qty, "entry": round(entry, 2), "entry_time": t.strftime("%H:%M"),
                         "stop": round(plan["stop"], 2), "target": round(plan["target"], 2) if plan["target"] else None,

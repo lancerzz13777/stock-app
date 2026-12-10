@@ -177,3 +177,19 @@ Ayush: "reset the fund, not the memory… from today all you have is 10,000 rupe
   to app_state `fund_archive_20261210` (₹10,15,305, +1.5% vs Nifty +0.6% since 20 Nov), then cleared.
   Its rankings and IC checks (fund_scores, fund_ic, fund_plan) are kept for the 2027 checkpoints.
 - Reports: the 3:31 board shows the week pot; Telegram says once when a week locks or stops.
+
+## Fixing the agents' losses (10 Dec 2026)
+Backtested Breakout variants on ~90 days of real 5-minute bars (276 trades). Net P&L after charges, split
+older half / newer half (the app's own "pattern must hold in both" rule):
+- Current 1% stop: **−₹671** (old −639, new −32) — the stop was cut short too often.
+- **Stop 2%: +₹443 (old +26, new +416)** — positive in both halves. **Adopted.**
+- Stop 1.5%: +₹251 but old half −79 (fails the both-halves rule).
+- Skipping stocks already up >2% at entry: −₹1,691 — much WORSE. The earlier "it buys after the jump"
+  guess was wrong: the strong movers are its better trades. Not adopted.
+Changes made:
+- Breakout stop widened from 1% to 2% of the opening range (target stays 2x risk).
+- Tiny leftover-cash trades skipped: a trade below half the agent's per-trade size just pays charges.
+- Quant left as-is (near break-even, −₹67 over 30 trades; its drag is charges, already cut by the smaller
+  ₹1,500 x 2 size). It has no intraday edge to tune and its picks aren't in history to backtest.
+Honest note: 276 trades over 3 months is thin. +₹1.7 a trade is a tiny edge and the older half was almost flat.
+This improves the odds, it does not guarantee a profitable week.

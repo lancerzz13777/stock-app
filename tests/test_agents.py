@@ -50,7 +50,7 @@ class Agents(unittest.TestCase):
     def test_breakout_needs_volume_and_a_range_break(self):
         flat = two_days([100.0] * 75)
         self.assertEqual(self.run_agent("breakout", {"X": flat}), [])
-        path = [100.0] * 3 + [100.0] * 3 + [101.0] + [103.0] * 68
+        path = [100.0] * 6 + [101.0] + [106.0] * 68   # a clean break then a 5% run: clears the 2x-risk target
         vol = [1000] * 6 + [5000] + [1000] * 68
         trades = self.run_agent("breakout", {"X": two_days(path, vol)})
         self.assertEqual(trades[0]["reason"], "target")
@@ -189,7 +189,7 @@ class LiveMessages(unittest.TestCase):
                                "WHERE mode='live' GROUP BY agent").fetchall()
         for key, n, biggest, still_open in got:
             a = agents.BY_KEY[key]
-            self.assertEqual(n, a.max_trades)
+            self.assertLessEqual(n, a.max_trades)                       # a leftover-cash trade too small to beat charges is skipped
             self.assertLessEqual(biggest, a.per_trade)                  # old lessons said 150%: the limit wins
             self.assertEqual(still_open, 0)
 
