@@ -277,18 +277,34 @@ def scorecard(con, cfg: dict, day: str) -> str | None:
     holdings this week, live IC, and the day-trading agents' week. None if there is nothing to report yet."""
     from . import agents
     ensure(con)
+    agents.ensure(con)
     week0 = (pd.Timestamp(day) - pd.Timedelta(days=pd.Timestamp(day).weekday())).date().isoformat()  # Monday
     nav = pd.read_sql_query("SELECT date, nav, nifty FROM fund_nav WHERE date <= ? ORDER BY date", con, params=(day,))
-    if nav.empty:
+    out = ["📋 <b>Weekly scorecard</b> · week of " + pd.Timestamp(week0).strftime("%d %b %Y")]
+    if not nav.empty:  # empty while the fund is paused (10 Dec 2026): the agents' week is still worth sending
+        out += _fund_lines(con, cfg, day, week0, nav)
+    wk = pd.read_sql_query("SELECT agent, pnl FROM agent_trades WHERE mode='live' AND pnl IS NOT NULL AND day >= ? AND day <= ?",
+                           con, params=(max(week0, agents.RECORD_FROM), day))
+    if len(wk):
+        g = wk.groupby("agent")["pnl"].agg(["sum", "count", lambda p: (p > 0).mean() * 100])
+        g.columns = ["pnl", "n", "won"]
+        out.append(f"🤖 Day-trading agents this week: <b>₹{wk['pnl'].sum():+,.2f}</b> after charges")
+        out += [f"• {agents.BY_KEY[k].name if k in agents.BY_KEY else k}: ₹{r.pnl:+,.2f} ({int(r.n)} trades, {r.won:.0f}% won)"
+                for k, r in g.sort_values("pnl", ascending=False).iterrows()]
+    if len(out) == 1:
         return None
+    out.append("<i>Paper money only. One week is mostly noise: judge after months, not days.</i>")
+    return "\n".join(out)
+
+
+def _fund_lines(con, cfg: dict, day: str, week0: str, nav) -> list[str]:
     before = nav[nav["date"] < week0]
     base = before.iloc[-1] if len(before) else nav.iloc[0]  # first week: from the first valuation
     now = nav.iloc[-1]
     pct = lambda a, b: (a / b - 1) * 100 if a and b else None
     f_wk, n_wk = pct(now["nav"], base["nav"]), pct(now["nifty"], base["nifty"])
     s = summary(con, cfg)
-    out = ["📋 <b>Weekly scorecard</b> · week of " + pd.Timestamp(week0).strftime("%d %b %Y"),
-           f"📈 Paper fund this week: <b>{f_wk:+.2f}%</b>" + (f" vs Nifty {n_wk:+.2f}%" if n_wk is not None else "")
+    out = [f"📈 Paper fund this week: <b>{f_wk:+.2f}%</b>" + (f" vs Nifty {n_wk:+.2f}%" if n_wk is not None else "")
            + (f" ({'ahead' if f_wk >= n_wk else 'behind'} by {abs(f_wk - n_wk):.2f}%)" if n_wk is not None else ""),
            f"Since {s['since']}: {s['fund_pct']:+.2f}%" + (f" vs Nifty {s['nifty_pct']:+.2f}%" if s["nifty_pct"] is not None else "")
            + f" · value ₹{s['nav']:,.0f}"]
@@ -302,16 +318,7 @@ def scorecard(con, cfg: dict, day: str) -> str | None:
     if s["live_ic"] is not None and s["backtest"]:
         out.append(f"Live IC {s['live_ic']:+.3f} over {s['ic_months']} month(s) vs backtest {s['backtest']['ic']:+.3f}"
                    + (" ✅" if s["live_ic"] > 0 else " ⚠️ (watch: near zero for 6+ months means the edge faded)"))
-    wk = pd.read_sql_query("SELECT agent, pnl FROM agent_trades WHERE mode='live' AND pnl IS NOT NULL AND day >= ? AND day <= ?",
-                           con, params=(max(week0, agents.RECORD_FROM), day))
-    if len(wk):
-        g = wk.groupby("agent")["pnl"].agg(["sum", "count", lambda p: (p > 0).mean() * 100])
-        g.columns = ["pnl", "n", "won"]
-        out.append(f"🤖 Day-trading agents this week: <b>₹{wk['pnl'].sum():+,.2f}</b> after charges")
-        out += [f"• {agents.BY_KEY[k].name if k in agents.BY_KEY else k}: ₹{r.pnl:+,.2f} ({int(r.n)} trades, {r.won:.0f}% won)"
-                for k, r in g.sort_values("pnl", ascending=False).iterrows()]
-    out.append("<i>Paper money only. One week is mostly noise: judge after months, not days.</i>")
-    return "\n".join(out)
+    return out
 
 
 def _ssh(cfg: dict, cmd: str, data: str | None = None) -> str:

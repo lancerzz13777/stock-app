@@ -149,6 +149,17 @@ class Fund(unittest.TestCase):
         self.assertIn("Breakout Bot: ₹+12.50 (1 trades, 100% won)", card)
         self.assertNotIn("Quant Bot", card)
 
+    def test_scorecard_still_sends_the_agents_week_while_the_fund_is_paused(self):
+        from unittest import mock
+        from screener import agents
+        agents.ensure(self.con)
+        self.con.execute("INSERT INTO agent_trades (day, agent, symbol, mode, pnl) VALUES (?, 'quant', 'Y', 'live', -3)",
+                         (DAYS[11],))
+        with mock.patch.object(agents, "RECORD_FROM", "2026-01-01"):
+            card = fund.scorecard(self.con, self.cfg, DAYS[11])                # no fund_nav rows: fund paused
+        self.assertIn("Quant Bot: ₹-3.00 (1 trades, 0% won)", card)
+        self.assertNotIn("Paper fund", card)
+
     def test_live_ic_is_measured_a_month_later_and_dropped_stocks_are_sold(self):
         fund.rebalance(self.con, self.cfg, self.research(STOCKS[::-1]), DAYS[0])
         fund.mark(self.con, self.cfg, DAYS[20])
