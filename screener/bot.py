@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 from .config import ROOT
 from .db import connect, get_state
 
-from . import advisor, agents, dips, fund, intraday, news, paper, pipeline, prices, telegram, tgfmt, wallet
+from . import advisor, agents, dips, fund, intraday, live, news, paper, pipeline, prices, telegram, tgfmt, wallet
 
 IST = ZoneInfo("Asia/Kolkata")
 MARKET_OPEN, MARKET_CLOSE = dtime(9, 15), dtime(15, 30)
@@ -693,6 +693,12 @@ class Bot:
         self._trading_day[day] = (ok, now)
         if not ok and known is None:
             log(f"No prices from today ({day}) - market holiday, scans paused")
+        if not ok:
+            live.reset_yahoo()  # a stuck Yahoo session looks exactly like a holiday; the next try starts fresh
+            if now.time() >= dtime(10, 0) and self.state_get("no_prices_alert") != day:
+                self.state_set("no_prices_alert", day)
+                self.say("⚠️ <b>No live prices since 9:30</b> on a weekday: an NSE holiday, or an internet / Yahoo "
+                         "problem. Agents and scans wait; I retry every 5 minutes.", rich=True)
         return ok
 
     def catch_up(self):

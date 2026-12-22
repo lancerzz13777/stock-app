@@ -198,6 +198,16 @@ def note() -> str:
     return _note
 
 
+def reset_yahoo() -> None:
+    """Start Yahoo over with a new session and cookie. After a network drop yfinance can keep a broken one
+    for the life of the process (21-22 Dec 2026: two trading days of stale prices, read as 'holiday')."""
+    try:
+        from yfinance.data import YfData
+        type(YfData)._instances.pop(YfData, None)
+    except Exception:  # a yfinance without this internal: nothing to reset
+        pass
+
+
 def quotes(symbols: list[str], cfg: dict | None = None) -> dict:
     """Live prices with automatic fallback to Yahoo if Angel has a hiccup."""
     src = source(cfg)
