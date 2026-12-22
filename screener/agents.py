@@ -50,8 +50,8 @@ class Agent:
 
 
 AGENTS = [  # trading now
-    Agent("breakout", "Breakout Bot", "Buys a break above the 9:15-9:30 range on strong volume, above VWAP; target 2x risk",
-          "opening-range breakout, stop up to 2%, target 2x risk; backtested on ~90 days", 3_300, 3, dtime(9, 30), dtime(13, 30), 6_600),
+    Agent("breakout", "Breakout Bot", "Buys a break above the 9:15-9:30 range on strong volume, above VWAP; lets winners run with a 2% trailing stop",
+          "opening-range breakout, stop up to 2%, trailing 2%, target 4x risk; backtested on ~100 days", 3_300, 3, dtime(9, 30), dtime(13, 30), 6_600),
     Agent("quant", "Quant Bot", "At 9:30 buys the quant engine's top picks that trade above VWAP; stop 1.5%, out by 3:10",
           "quant score tested monthly, not intraday", 1_500, 2, dtime(9, 30), dtime(10, 0), 3_000),
 ]
@@ -68,7 +68,7 @@ def ensure(con):
     con.executescript(SCHEMA)
     if "context" not in [r[1] for r in con.execute("PRAGMA table_info(agent_trades)")]:
         con.execute("ALTER TABLE agent_trades ADD COLUMN context TEXT")  # the conditions at entry, for learning
-    for col in ("stop", "target"):  # so an open trade can be carried on after a restart
+    for col in ("stop", "target", "trail"):  # so an open trade can be carried on after a restart
         if col not in [r[1] for r in con.execute("PRAGMA table_info(agent_trades)")]:
             con.execute(f"ALTER TABLE agent_trades ADD COLUMN {col} REAL")
 
@@ -201,10 +201,11 @@ def wants(agent: Agent, r: pd.Series, picks: set) -> dict | None:
     c = r["close"]
     if agent.key == "breakout":
         if r["strong"] and c > r["or_high"] >= r["prev_close"] and c > r["vwap"]:
-            # stop up to 2% (was 1%): on 94 days of 5-min bars the 1% stop was cut short too often
-            # (net -671, both halves losing); 2% made it +443, up in the older AND newer half. target stays 2x risk.
+            # stop up to 2% (was 1%): on 94 days of 5-min bars the 1% stop was cut short too often.
+            # 22 Dec 2026, 100 days: target 2x risk net -13; trail 2% + target 4x +1,895, up in all three thirds
+            # and still +1,154 without its 3 best trades. Winners pay for the losers only if they are let run.
             risk = _bounded(c, c - r["or_low"], 0.003, 0.02)
-            return {"stop": c - risk, "target": c + 2 * risk, "trail": None}
+            return {"stop": c - risk, "target": c + 4 * risk, "trail": 0.02}
     elif agent.key == "bounce":
         if r["chg"] <= -0.02 and c < r["vwap"] * 0.99 and c > r["open"] and r["volume"] >= 1.2 * r["vol_avg"]:
             risk = _bounded(c, c - r["day_low"] * 0.997, 0.005, 0.015)
@@ -293,13 +294,13 @@ def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: di
 
 # ---------------------------------------------------------------- results
 _COLS = ("day", "agent", "symbol", "qty", "entry", "entry_time", "exit", "exit_time", "reason", "pnl", "mode", "context",
-         "stop", "target")
+         "stop", "target", "trail")  # trail: each 5-minute cycle replays the day, so the trailing stop is rebuilt from it
 
 
 def _insert(con, day: str, agent: str, trades: list[dict], mode: str) -> None:
     con.executemany(f"INSERT OR REPLACE INTO agent_trades ({', '.join(_COLS)}) VALUES ({', '.join('?' * len(_COLS))})",
                     [(day, agent, *(t[c] for c in _COLS[2:10]), mode, json.dumps(t.get("context")), t.get("stop"),
-                      t.get("target")) for t in trades])
+                      t.get("target"), t.get("trail")) for t in trades])
 
 
 def save(con, day: str, agent: str, trades: list[dict], mode: str) -> None:

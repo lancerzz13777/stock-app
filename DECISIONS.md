@@ -193,3 +193,26 @@ Changes made:
   ₹1,500 x 2 size). It has no intraday edge to tune and its picks aren't in history to backtest.
 Honest note: 276 trades over 3 months is thin. +₹1.7 a trade is a tiny edge and the older half was almost flat.
 This improves the odds, it does not guarantee a profitable week.
+
+## Breakout lets winners run; Yahoo reset (22 Dec 2026)
+
+- **Bug:** 21-22 Dec were normal trading days but the bot read them as holidays. After the network cable dropped,
+  yfinance kept a broken session for the life of the process, so every 5-minute check failed silently. Now a failed
+  check resets Yahoo's session, and after 10:00 Telegram says "no live prices" instead of staying quiet.
+- **Re-test on 100 days (27 Jul-18 Dec), Breakout Bot, after charges.** The 2x-risk target fell to -Rs 13 once the
+  bad days of 10-18 Dec were in (it was +443 on 94 days): its edge was too thin to trust.
+
+  | Exit | Net | 1st third | 2nd third | 3rd third | without best 3 trades |
+  |---|---|---|---|---|---|
+  | target 2x (old) | -13 | -152 | +395 | -257 | -387 |
+  | target 3x | +789 | -72 | +861 | 0 | +230 |
+  | trail 1% | -28 | -199 | +41 | +130 | -525 |
+  | trail 2% | +1,471 | +194 | +782 | +495 | +809 |
+  | **trail 2% + target 4x (adopted)** | **+1,895** | **+193** | **+1,201** | **+502** | **+1,154** |
+
+  Up in 17 of 22 weeks under the weekly pot rules (old exit: 10 of 22).
+- **Tried and dropped:** only buying when 50/55/60% of stocks are up (no better; 50% much worse), late-day momentum
+  (-422 to -543), VWAP reclaim (-710). Weekly limits changed little, so they stay at -300 / +150.
+- **Caveat:** about 15 variants were tried on the same 100 days, so the real result will be lower than +1,895. The
+  pattern (tight exits lose, letting winners run wins) held across every neighbouring setting, which is why it was
+  adopted. Quant Bot is unchanged: its picks can't be backtested.

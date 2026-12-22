@@ -56,6 +56,31 @@ class Agents(unittest.TestCase):
         self.assertEqual(trades[0]["reason"], "target")
         self.assertGreater(trades[0]["pnl"], 0)
 
+    def test_breakout_trailing_stop_keeps_most_of_a_run_that_turns(self):
+        path = [100.0] * 6 + [101.0, 102.0, 103.0, 103.5] + [99.0] * 65  # up 2.5%, short of the 4x target, then a drop
+        vol = [1000] * 6 + [5000] + [1000] * 68
+        t = self.run_agent("breakout", {"X": two_days(path, vol)})[0]
+        self.assertEqual(t["reason"], "stop")  # the trailing stop rose to ~101.4 on the way up
+        self.assertGreater(t["exit"], t["entry"] * 0.995)  # sold near entry, not at the first 2% stop
+
+    def test_live_cycles_keep_the_trailing_stop(self):
+        import os, tempfile
+        from screener import db
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        con = db.connect(os.path.join(d.name, "t.db"))
+        self.addCleanup(con.close)
+        agents.ensure(con)
+        path = [100.0] * 6 + [101.0, 102.0, 103.0, 103.5] + [99.0] * 65
+        bars = agents.prepare({"X": two_days(path, [1000] * 6 + [5000] + [1000] * 68)}, DAY)
+        a, upto = agents.BY_KEY["breakout"], lambda n: {"X": bars["X"].iloc[:n]}
+        agents.trade_live(con, str(DAY), a, upto(8), set(), self.cfg, None, lambda s, t: True)  # bought, still open
+        self.assertEqual(agents.book(con, str(DAY), "breakout")[0]["trail"], 0.02)
+        agents.trade_live(con, str(DAY), a, upto(12), set(), self.cfg, None, lambda s, t: True)  # a later cycle
+        t = agents.book(con, str(DAY), "breakout")[0]
+        self.assertEqual(t["reason"], "stop")
+        self.assertGreater(t["exit"], t["entry"] * 0.995)
+
 
 class LiveMessages(unittest.TestCase):
     def setUp(self):
@@ -363,7 +388,7 @@ class Learning(unittest.TestCase):
                 ctx = {"time": "9:30-10:30", "market": mkt, "move": "up 0-2%", "volume": "volume below 2x"}
                 rows.append((day, "breakout", f"S{mkt[7]}", 1, 100, "10:00", 101, "11:00",
                              "stop" if pnl < 0 else "target", pnl + i % 3, "backtest", json.dumps(ctx)))
-        con.executemany("INSERT INTO agent_trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)", rows)
+        con.executemany("INSERT INTO agent_trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)", rows)
         les = agents.learn(con, "2026-11-05")["breakout"]
         self.assertIn(["market", "market down"], les["avoid"])
         self.assertNotIn(["market", "market up"], les["avoid"])
