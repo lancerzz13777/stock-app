@@ -237,3 +237,17 @@ Ayush: "fix these issues and make the agents profitable." Live since 10 Dec: -Rs
   rupees a year on Rs 9,600, with losing years (2022). In the real engine, 27 Jul-29 Dec: 10 days, 30 trades, -Rs 87.
   The test buys at the open; the bot buys at 9:35. Judge it after about 25 trading days of its own.
 - **Breakout Bot and Quant Bot retired.** To bring one back, move it from RETIRED to AGENTS in `screener/agents.py`.
+
+## Searching 2,816 day-trade rules (29 Dec 2026)
+Ayush asked for one profitable day-trade strategy from 10 years of data. `python research/intraday_search.py`,
+rules fixed before any result: 11 things known at the open x top/bottom x 3 or 5 stocks x long/short x 4 stops
+x 8 market moods. Choose on 2016-21 (t >= 3), then 2022-24 (t >= 2), then 2025-26 (> 0).
+- Luck alone makes the best of 2,816 tries reach about t 4.0. **None passed all three steps.** 5 passed the first.
+- 80 were positive in all three periods; the top 14 are all one idea: buy the stocks that opened down the most on a
+  morning the whole market opens lower. That is Gap Bot, which stays as it is.
+- Market opening 0.5%+ lower instead of 0.3%: per trade better in every period, one losing year instead of three,
+  but less money over 10 years on Rs 1 lakh (Rs 1,12,950 vs Rs 1,34,423; since 2022 Rs 39,985 vs Rs 46,704). The days in
+  between still made a little, so the 0.3% line is kept.
+- Buying at 9:30 instead of the 9:15 open, 10 gap-down days of 5-minute data: +0.36% vs +0.45% before costs on average,
+  so the bot's later buy costs little. 10 days are too few to be sure.
+- Everything else, including every short and every rule for normal days, loses after costs in the later years.
