@@ -405,7 +405,8 @@ def health(con, cfg: dict | None = None) -> list[str]:
     if last_day and (now.hour >= 16 or last_day < now.date().isoformat()) and (g("agents_report") or "") < last_day:
         bad.append(f"the agents' 3:31 report for {last_day} was not sent")
     picks = json.loads(g("quant_picks") or "null")
-    if picks and pd.Timestamp(picks["at"]) < pd.Timestamp.now() - pd.Timedelta(days=8):
+    used = agents.BY_KEY["quant"] in agents.AGENTS or (cfg and cfg["fund"].get("enabled"))  # old picks matter only then
+    if used and picks and pd.Timestamp(picks["at"]) < pd.Timestamp.now() - pd.Timedelta(days=8):
         bad.append(f"the quant picks are old (ranked {picks['at'][:10]}): turn the PC on in the evening")
     ensure(con)  # the books must add up
     first = con.execute("SELECT MIN(date) FROM fund_nav").fetchone()[0]
