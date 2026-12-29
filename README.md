@@ -89,7 +89,7 @@ Each evening the bot values a ₹10 lakh **paper** portfolio built from the quan
 - Every trade saves the conditions at the moment of buying: time of day, the market's direction (share of stocks up), how far the stock had already moved, and volume.
 - Each agent looks at its last 90 days of trades and asks: "Under which condition do I keep losing?"
 - A pattern counts only when it lost in **both** the older and the newer half of those trades. That keeps one bad week from creating a rule. The agent then skips that condition, with at most 2 rules each.
-- Its trade size follows its overall record: 25% of its limit for a steady loser, up to 100% for a steady winner. It never goes past ₹10,000 a trade (Breakout Bot) or its daily money, and never to zero, so it keeps measuring.
+- Its trade size follows its overall record: 25% of its limit for a steady loser, up to 100% for a steady winner. It never goes past its limit per trade or its daily money, and never to zero, so it keeps measuring.
 - Lessons are made after the market closes and used from the next trading day. Telegram and the dashboard explain each one in plain words.
 
 **Quant fund (every month):**
@@ -103,12 +103,13 @@ Tests the classic pairs trade (buy the stock that fell behind its partner, short
 
 ## Trading agents (menu → A1 backtest, A2 run; or double-click `agents.bat`)
 
-Two robot day-traders, each with its own **paper** money for the day: Breakout Bot ₹30,000 (up to ₹10,000 a trade, 3 trades), Quant Bot ₹10,000. They never use more than that and there's no leverage. Each trade has a stop-loss, and everything closes by 3:10 PM:
+One robot day-trader on a **paper** pot of ₹10,000 a week, up to 3 trades of ₹3,200, no leverage. Each trade has a stop-loss, and everything closes by 3:10 PM:
 
 | Agent | Strategy | Backed by |
 |---|---|---|
-| Breakout Bot | break above the 9:15–9:30 range on strong volume | the app's 60-day day-trade backtest |
-| Quant Bot | the quant engine's top picks above VWAP at 9:30, stop 1.5% | quant score tested monthly, not intraday |
+| Gap Bot | only when the whole market opens 0.3%+ lower (about 25 mornings a year): the 3 most-traded stocks that opened down the most, stop 3% | the only one of 20 rules up in all three parts of 10 years after costs (`python research/intraday_10y.py`); small and **not proven** |
+
+**Retired 29 Dec 2026:** Breakout Bot and Quant Bot. An average NSE stock falls 0.12% between open and close and a round trip costs 0.21%, so buying every day starts 0.33% behind. See `DECISIONS.md`.
 
 **Retired 23 Nov 2026:** Bounce Bot (buys a stock down 2%+ when a green candle appears) and Trend Rider (buys a stock up 1.5–6% at new highs, 1% trailing stop). Both lost money in their ~80-day backtests: −₹1,629 (22% of trades won) and −₹1,424 (32% won). Their money went to Breakout Bot, the only one that made money in that backtest (+₹810, 157 trades: the same days its rules were chosen on, so it proves little; the bot's own day-trade re-test on 25 Nov 2026 was −₹41 over 84 days). Their past trades still show on the dashboard.
 

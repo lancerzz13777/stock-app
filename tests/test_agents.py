@@ -12,6 +12,7 @@ from screener import agents
 from screener.config import load_config
 
 DAY = date(2026, 11, 20)
+TRADING = list(agents.AGENTS)  # the bots really trading now
 
 
 def candles(prices, volume=1000, day=DAY):
@@ -82,6 +83,44 @@ class Agents(unittest.TestCase):
         self.assertGreater(t["exit"], t["entry"] * 0.995)
 
 
+    def test_gap_bot_buys_the_hardest_hit_stocks_only_when_the_whole_market_opens_lower(self):
+        opens = lambda p: two_days([p + 0.01 * k for k in range(75)])     # yesterday closed at 100
+        bars = {"A": opens(99.0), "B": opens(95.0), "C": opens(98.0), "D": opens(97.0), "SPLIT": opens(50.0), "UP": opens(102.0)}
+        trades = self.run_agent("gap", bars)
+        self.assertEqual(sorted(t["symbol"] for t in trades), ["B", "C", "D"])  # not the split, not the riser
+        self.assertTrue(all(t["entry_time"] == "09:30" and t["reason"] == "closed 3:10" for t in trades))
+        self.assertLessEqual(sum(t["qty"] * t["entry"] for t in trades), agents.BY_KEY["gap"].cap)
+        calm = {"B": opens(95.0), "X": opens(100.0), "Y": opens(100.1), "Z": opens(100.2)}
+        self.assertEqual(self.run_agent("gap", calm), [])                 # one stock fell, the market didn't
+
+    def test_gap_bot_stop_is_3_percent(self):
+        path = [95.0] * 6 + [91.0] * 69
+        t = self.run_agent("gap", {"X": two_days(path)})[0]
+        self.assertEqual(t["reason"], "stop")
+        self.assertAlmostEqual(t["exit"] / t["entry"], 0.97, places=2)
+
+
+class PastStockList(unittest.TestCase):
+    def test_a_backtest_day_only_knows_the_stocks_popular_before_it(self):
+        import os, tempfile
+        from screener import db, intraday
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        con = db.connect(os.path.join(d.name, "t.db"))
+        self.addCleanup(con.close)
+        days = [x.date().isoformat() for x in pd.bdate_range("2026-10-01", periods=30)]
+        for i, day in enumerate(days):                                    # HOT explodes on day 20, OLD is steady
+            for s, vol in (("OLD", 1000), ("HOT", 1 if i < 20 else 10 ** 6)):
+                con.execute("INSERT INTO prices (symbol, date, open, high, low, close, volume) VALUES (?,?,200,200,200,200,?)",
+                            (s, day, vol))
+        cfg = load_config()
+        cfg["intraday"]["universe_size"] = 1
+        got = intraday.liquid_by_day(con, cfg, days[10])
+        self.assertEqual(got[days[20]], {"OLD"})                          # the very day it jumps: not known yet
+        self.assertEqual(got[days[21]], {"HOT"})
+        self.assertGreater(max(got), days[-1])                            # and a list for the next day
+
+
 class LiveMessages(unittest.TestCase):
     def setUp(self):
         import os, tempfile
@@ -94,7 +133,9 @@ class LiveMessages(unittest.TestCase):
         self.cfg, self.bars = load_config(), {}
         for p in (mock.patch.object(live, "candles", lambda syms, *a, **k: {s: self.bars[s] for s in syms if s in self.bars}),
                   mock.patch("screener.bot.log"),  # never into the real log: the health check reads it
-                  mock.patch.object(intraday, "liquid_universe", lambda *a: sorted(self.bars))):
+                  mock.patch.object(intraday, "liquid_universe", lambda *a: sorted(self.bars)),
+                  # these check the engine (money, stops, restarts) with two bots that trade on any day
+                  mock.patch.object(agents, "AGENTS", [agents.BY_KEY["breakout"], agents.BY_KEY["quant"]])):
             p.start()
             self.addCleanup(p.stop)
 
@@ -115,7 +156,7 @@ class LiveMessages(unittest.TestCase):
 
     def test_the_week_pot_stops_buying_at_its_limits_says_so_once_and_never_uses_more_than_it_has(self):
         w = load_config()["agents"]["week"]
-        self.assertLessEqual(sum(a.cap for a in agents.AGENTS), w["money"] - w["stop_loss"])
+        self.assertLessEqual(sum(a.cap for a in TRADING), w["money"] - w["stop_loss"])
         self.cfg = {**self.cfg, "agents": {**self.cfg["agents"], "week": {**w, "start": "2026-11-09"}}}  # weeks 9-15, 16-22 Nov
         agents.ensure(self.con)
         add = lambda day, pnl: self.con.execute("INSERT INTO agent_trades (day, agent, symbol, mode, pnl, exit) "
@@ -264,7 +305,21 @@ class LiveMessages(unittest.TestCase):
         self.assertEqual(self.report("15:31"), "")
         self.bars = {"X": two_days([100.0] * 75)}
         self.at("11:00", picks=())
-        self.assertIn("results", self.report("15:31"))
+        text = self.report("15:31")
+        self.assertIn("results", text)
+        self.assertIn("No trade today", text)
+
+    def test_gap_bot_trades_live_and_ignores_the_quant_picks(self):
+        from unittest import mock
+        opens = lambda p: two_days([p + 0.01 * k for k in range(75)])
+        self.bars = {"A": opens(99.0), "B": opens(97.0), "PICK": opens(95.0)}
+        from screener import intraday
+        with mock.patch.object(agents, "AGENTS", TRADING), \
+                mock.patch.object(intraday, "liquid_universe", lambda *a: ["A", "B"]):
+            self.assertEqual(len(self.at("09:35", picks=("PICK",))), 2)
+            self.assertEqual(sorted(r[1] for r in self.rows()), ["A", "B"])
+            self.at("15:20")
+        self.assertEqual({r[4] for r in self.rows()}, {"closed 3:10"})
 
 
 class PaperDayTrades(unittest.TestCase):
@@ -373,6 +428,12 @@ class Dashboard(unittest.TestCase):
 
 
 class Learning(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+        p = mock.patch.object(agents, "AGENTS", [agents.BY_KEY["breakout"]])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_a_loss_pattern_seen_in_old_and_new_trades_is_avoided_and_explained(self):
         import json, os, tempfile
         from screener import db

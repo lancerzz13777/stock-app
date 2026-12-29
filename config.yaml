@@ -184,11 +184,11 @@ intraday:
   retest_days: 7               # the bot re-tests this setup on the last 60 days every week. If it LOST money,
                                # day-trade alerts pause (signals are still paper-tested) until it works again.
 
-# Trading agents: 2 paper day-traders sharing one Rs 10,000 pot a week (Breakout up to Rs 6,600 in trades, Quant Rs 3,000), run inside the bot (menu A1/A2 explain them)
+# Trading agent: Gap Bot, a paper day-trader on one Rs 10,000 pot a week (up to 3 trades of Rs 3,200), run inside the bot (menu A1/A2 explain it)
 agents:
   enabled: true                # trade every 5-minute candle 9:30-3:10 and send a leaderboard at 3:31
   week:                        # one pot of paper money a week (10 Dec 2026, Ayush's choice; DECISIONS.md)
-    money: 10000               # the agents' caps add up to 9,600: even after the loss limit they never use more than they have
+    money: 10000               # the agent may use up to 9,600: even after the loss limit they never use more than they have
     start: "2026-12-10"        # a week = 7 days from here (Thu-Wed); then a new pot of the same size
     stop_loss: 300             # week down Rs 300 (closed trades) -> no new trades until next week
     lock_profit: 150           # week up Rs 150 -> no new trades until next week: the profit is kept

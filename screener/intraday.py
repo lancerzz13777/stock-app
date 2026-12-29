@@ -74,6 +74,25 @@ def liquid_universe(con, cfg: dict) -> list[str]:
     return list(out)
 
 
+def liquid_by_day(con, cfg: dict, since: str) -> dict[str, set]:
+    """{day: the most traded stocks as known the evening BEFORE it}, for backtests. Testing the past on today's list
+    flatters every rule: stocks get on it because they just jumped (29 Dec 2026: +1,858 became -106)."""
+    ic = cfg["intraday"]
+    start = (pd.Timestamp(since) - pd.Timedelta(days=45)).date().isoformat()
+    df = pd.read_sql_query("SELECT symbol, date, close, volume FROM prices WHERE date >= ? AND symbol NOT LIKE '^%'",
+                           con, params=(start,))
+    if df.empty:
+        return {}
+    close = df.pivot(index="date", columns="symbol", values="close")
+    turnover = (close * df.pivot(index="date", columns="symbol", values="volume")).rolling(20, min_periods=1).mean()
+    turnover = turnover.ffill(limit=10).where(close.ffill(limit=10) >= ic["min_price"])
+    out, dates = {}, list(turnover.index)
+    for i, day in enumerate(dates + [(pd.Timestamp(dates[-1]) + pd.Timedelta(days=1)).date().isoformat()]):
+        if i and day >= since:
+            out[day] = set(turnover.iloc[i - 1].nlargest(ic["universe_size"]).index)
+    return out
+
+
 def fetch_bars(symbols: list[str], cfg: dict, period: str) -> dict[str, pd.DataFrame]:
     """5-min candles in IST market hours. {symbol: DataFrame[open, high, low, close, volume]}."""
     out = {}
@@ -112,13 +131,13 @@ def load_bars(con, symbols: list[str], since: str = "") -> dict[str, pd.DataFram
     """Stored candles of these stocks from day `since` on. Only what is asked for: the table grows every day and
     the laptop server has little memory."""
     ensure(con)
-    df = pd.read_sql_query(f"SELECT * FROM intraday_bars WHERE symbol IN ({', '.join('?' * len(symbols))}) AND ts >= ? "
-                           "ORDER BY symbol, ts", con, params=(*symbols, since))
     out = {}
-    for s, g in df.groupby("symbol"):
-        g = g.drop(columns="symbol")
-        g.index = pd.to_datetime(g.pop("ts"))
-        out[s] = g
+    for s in sorted(set(symbols)):  # one stock at a time: the text columns of all of them at once are too big for it
+        g = pd.read_sql_query("SELECT ts, open, high, low, close, volume FROM intraday_bars WHERE symbol=? AND ts >= ? "
+                              "ORDER BY ts", con, params=(s, since))
+        if len(g):
+            g.index = pd.to_datetime(g.pop("ts"))
+            out[s] = g
     return out
 
 
@@ -233,12 +252,15 @@ def backtest(con, cfg: dict, refresh: bool = True, progress=None) -> dict:
     if refresh:
         save_bars(con, fetch_bars(symbols, cfg, period=f"{ic['backtest_days']}d"))
     since = (pd.Timestamp.now() - pd.Timedelta(days=130)).date().isoformat()
-    bars = load_bars(con, symbols, since=since)
+    liquid = liquid_by_day(con, cfg, since)
+    bars = load_bars(con, sorted(set().union(*liquid.values())), since=since)
 
     candidates = []
     for s, df in bars.items():
         df = add_columns(df)
         for day, ddf in df.groupby(df.index.date):
+            if s not in liquid.get(str(day), ()):
+                continue  # not on the list that morning
             t = trade_for_day(ddf, ic["budget"], cfg)
             if t:
                 candidates.append({"day": str(day), "symbol": s, **t})

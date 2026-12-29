@@ -1,4 +1,4 @@
-"""TRADING AGENTS: robot day-traders, each with its own PAPER account for the day (Breakout Rs 30,000, Quant Rs 10,000).
+"""TRADING AGENTS: robot day-traders on a PAPER account of Rs 10,000 a week (config agents.week).
 
 Each agent watches the 100 most-traded NSE stocks on 5-minute candles and follows one strategy.
 It buys only with its own day's money (no leverage, never more), uses a stop-loss on every trade
@@ -50,12 +50,19 @@ class Agent:
 
 
 AGENTS = [  # trading now
-    Agent("breakout", "Breakout Bot", "Buys a break above the 9:15-9:30 range on strong volume, above VWAP; lets winners run with a 2% trailing stop",
-          "opening-range breakout, stop up to 2%, trailing 2%, target 4x risk; backtested on ~100 days", 3_300, 3, dtime(9, 30), dtime(13, 30), 6_600),
-    Agent("quant", "Quant Bot", "At 9:30 buys the quant engine's top picks that trade above VWAP; stop 1.5%, out by 3:10",
-          "quant score tested monthly, not intraday", 1_500, 2, dtime(9, 30), dtime(10, 0), 3_000),
+    # 3 trades x 3% stop = about the week's Rs 300 loss limit
+    Agent("gap", "Gap Bot", "Only on mornings the whole market opens 0.3%+ lower (about 25 a year): buys the 3 stocks that "
+          "opened down the most; stop 3%, out by 3:10",
+          "the only one of 20 rules up in all three parts of 10 years after costs; not proven", 3_200, 3,
+          dtime(9, 30), dtime(10, 0), 9_600),
 ]
-RETIRED = [  # 23 Nov 2026: lost money in their own ~80-day backtests; kept so their past trades still show
+RETIRED = [  # kept so their past trades still show
+    # 29 Dec 2026: an average NSE stock falls 0.12% from open to close and a round trip costs 0.21%, so buying every
+    # day starts 0.33% behind. All 2,720 breakouts in 106 days: -0.06% each before charges (t -2.3). See DECISIONS.md.
+    Agent("breakout", "Breakout Bot", "Buys a break above the 9:15-9:30 range on strong volume, above VWAP; lets winners run with a 2% trailing stop",
+          "retired 29 Dec 2026: no edge once tested on the stocks known that day", 3_300, 3, dtime(9, 30), dtime(13, 30), 6_600),
+    Agent("quant", "Quant Bot", "At 9:30 buys the quant engine's top picks that trade above VWAP; stop 1.5%, out by 3:10",
+          "retired 29 Dec 2026: its monthly score has no edge within a day", 1_500, 2, dtime(9, 30), dtime(10, 0), 3_000),
     Agent("bounce", "Bounce Bot", "Buys a stock down 2%+ today and 1% under VWAP when a strong green candle appears; "
           "target = back to VWAP", "retired 23 Nov 2026: lost in its backtest", 3300, 3, dtime(10, 0), dtime(14, 0)),
     Agent("rider", "Trend Rider", "Buys a stock up 1.5-6% making new day highs on strong volume; "
@@ -188,7 +195,12 @@ def prepare(bars: dict[str, pd.DataFrame], day) -> dict[str, pd.DataFrame]:
         today["day_low"] = today["low"].cummin()
         today["strong"] = today["volume"] >= 1.5 * today["vol_avg"]
         today["prev_close"] = today["close"].shift(1)
+        opened = today.index[0].time() == dtime(9, 15)
+        today["gap"] = today["open"].iloc[0] / before["close"].iloc[-1] - 1 if opened else float("nan")
         out[s] = today
+    market = pd.Series({s: df["gap"].iloc[0] for s, df in out.items()}, dtype=float).median()
+    for df in out.values():
+        df["market_gap"] = market
     return out
 
 
@@ -202,8 +214,6 @@ def wants(agent: Agent, r: pd.Series, picks: set) -> dict | None:
     if agent.key == "breakout":
         if r["strong"] and c > r["or_high"] >= r["prev_close"] and c > r["vwap"]:
             # stop up to 2% (was 1%): on 94 days of 5-min bars the 1% stop was cut short too often.
-            # 22 Dec 2026, 100 days: target 2x risk net -13; trail 2% + target 4x +1,895, up in all three thirds
-            # and still +1,154 without its 3 best trades. Winners pay for the losers only if they are let run.
             risk = _bounded(c, c - r["or_low"], 0.003, 0.02)
             return {"stop": c - risk, "target": c + 4 * risk, "trail": 0.02}
     elif agent.key == "bounce":
@@ -216,6 +226,9 @@ def wants(agent: Agent, r: pd.Series, picks: set) -> dict | None:
     elif agent.key == "quant":
         if r.name in picks and c > r["vwap"]:
             return {"stop": c * 0.985, "target": None, "trail": None}
+    elif agent.key == "gap":
+        if r["market_gap"] < -0.003 and -0.12 < r["gap"] < 0:  # beyond 12%: a split or real news, not a scare
+            return {"stop": c * 0.97, "target": None, "trail": None}
     return None
 
 
@@ -276,7 +289,8 @@ def run_day(agent: Agent, day_bars: dict[str, pd.DataFrame], picks: set, cfg: di
                 plan["context"] = context(r, t, breadth.get(t, 0.5))
                 if any((f, b) in avoid for f, b in plan["context"].items()):
                     continue  # a condition this agent has learned it loses in
-                cands.append((abs(r["chg"]) if agent.key != "breakout" else r["volume"] / r["vol_avg"], s, r, plan))
+                rank = {"breakout": r["volume"] / r["vol_avg"], "gap": -r["gap"]}.get(agent.key, abs(r["chg"]))
+                cands.append((rank, s, r, plan))
         for _, s, r, plan in sorted(cands, key=lambda x: (x[1] in picks, x[0]), reverse=True):  # quant picks first
             if len(done) + len(open_) >= agent.max_trades:
                 break
@@ -397,12 +411,14 @@ def backtest(con, cfg: dict, refresh: bool = True) -> pd.DataFrame:
         with ui.console.status("[cyan]Downloading ~60 days of 5-minute candles (free, Yahoo)..."):
             intraday.save_bars(con, intraday.fetch_bars(symbols, cfg, period=f"{cfg['intraday']['backtest_days']}d"))
     since = (pd.Timestamp.now() - pd.Timedelta(days=130)).date().isoformat()  # ~85 trading days; the table keeps growing
-    bars = intraday.load_bars(con, symbols, since=since)
+    liquid = intraday.liquid_by_day(con, cfg, since)
+    bars = intraday.load_bars(con, sorted(set().union(*liquid.values())), since=since)
     days = sorted({d for df in bars.values() for d in df.index.date})
     ensure(con)
     con.execute("DELETE FROM agent_trades WHERE mode='backtest'")
     for i, day in enumerate(days[1:], 1):
-        window = {s: df[(df.index.date == days[i - 1]) | (df.index.date == day)] for s, df in bars.items()}
+        window = {s: df[(df.index.date == days[i - 1]) | (df.index.date == day)] for s, df in bars.items()
+                  if s in liquid.get(day.isoformat(), ())}  # only what was on the list that morning
         today = prepare(window, day)
         for a in AGENTS:
             if a.key != "quant":
@@ -448,6 +464,9 @@ def week_line(wk: dict) -> str:
 def board_text(con, day: str, cfg: dict | None = None) -> str:
     lb = leaderboard(con, "live", day)
     lines = [f"🏁 <b>Agents' paper results {day}</b> (paper, after charges)"]
+    if not lb["trades"].sum():
+        lines.append("No trade today. Gap Bot only buys on mornings the whole market opens 0.3%+ lower, "
+                     "about 25 days a year: on other days buying costs more than it earns.")
     for i, r in enumerate(lb.itertuples(), 1):
         lines.append(f"{i}. {r.agent}: <b>₹{r.pnl:+,.2f}</b> ({r.trades} trades"
                      + (f", {r.win_rate:.0f}% won)" if r.trades else ")"))
@@ -469,6 +488,8 @@ def live_cycle(con, cfg: dict, picks: set, now: datetime) -> list[str]:
     """Carries every agent on to the latest closed candles; returns messages for what was bought and sold."""
     from . import live
     ensure(con)
+    if BY_KEY["quant"] not in AGENTS:
+        picks = set()  # only Quant Bot buys them; they must not join the others' stock list
     symbols = sorted(set(intraday.liquid_universe(con, cfg)) | picks)
     naive, day = now.replace(tzinfo=None), now.date().isoformat()
     open_syms = {r[0] for r in con.execute("SELECT symbol FROM agent_trades WHERE mode='live' AND day=? AND exit IS NULL",

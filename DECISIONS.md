@@ -216,3 +216,24 @@ This improves the odds, it does not guarantee a profitable week.
 - **Caveat:** about 15 variants were tried on the same 100 days, so the real result will be lower than +1,895. The
   pattern (tight exits lose, letting winners run wins) held across every neighbouring setting, which is why it was
   adopted. Quant Bot is unchanged: its picks can't be backtested.
+
+## Why the agents lose, and what replaced them (29 Dec 2026)
+Ayush: "fix these issues and make the agents profitable." Live since 10 Dec: -Rs 415 on 50 trades.
+
+- **The 10 and 22 Dec backtests were wrong (my mistake).** They tested past days on every stock in the candle table,
+  including ones that only joined the 100 most-traded list later, often because they had jumped. With the list known
+  the evening before each day, 106 days (27 Jul-29 Dec): trailing exit **+1,858 becomes -106**, old 2x exit +422 becomes -383.
+  Fixed in `intraday.liquid_by_day`, used by the agents' backtest and by the one that switches the day-trade alerts.
+- **Breakout has no edge to tune:** all 2,720 first signals average -0.06% before charges (t -2.3).
+- **The cause:** from 2016 to 2026 the average liquid stock falls 0.09-0.13% from open to close, and a round trip costs
+  0.21%. 20 simple rules fixed before any result (`python research/intraday_10y.py`, 10 years, delisted stocks
+  included, picked on 2016-21, checked on 2022-24 and 2025-26): 18 lose in the checking years, most by a lot.
+- **Short-selling the biggest gap-ups** looked good (+0.26 / +0.17 / +0.13%), but not after a penalty for stocks locked
+  at the upper circuit, which can't be bought back (+0.08 / -0.34 / 0.00%). Dropped.
+- **Gap Bot (adopted, paper):** when the median stock opens 0.3%+ lower, buy the 3 that opened down the most. Net per
+  trade with a 3% stop and stocks under Rs 3,200: +0.75% (123 days), +0.27% (77), +0.31% (53). Without a stop +1.03,
+  +0.28, +0.08. The average stock on the same days: -0.13, -0.04, 0.00.
+- **Not proven:** since 2022 about +0.25% a trade (t about 1.25), roughly half the days won. That is a few hundred
+  rupees a year on Rs 9,600, with losing years (2022). In the real engine, 27 Jul-29 Dec: 10 days, 30 trades, -Rs 87.
+  The test buys at the open; the bot buys at 9:35. Judge it after about 25 trading days of its own.
+- **Breakout Bot and Quant Bot retired.** To bring one back, move it from RETIRED to AGENTS in `screener/agents.py`.
