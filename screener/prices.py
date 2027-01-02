@@ -11,10 +11,9 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 import requests
-import yfinance as yf
 
 from . import ui
-
+from .config import yahoo_download
 
 NIFTY_SYMBOL = "^NSEI"
 # NSE's free official end-of-day files (published around 6 PM). Yahoo is often a day late for NSE closes.
@@ -95,7 +94,7 @@ def _yahoo(symbol: str) -> str:
 
 def _fetch(symbols: list[str], **kwargs) -> dict[str, pd.DataFrame]:
     """Downloads a batch. Returns {symbol: DataFrame[date, open, high, low, close, volume]}."""
-    raw = yf.download(
+    raw = yahoo_download(
         [_yahoo(s) for s in symbols],
         group_by="ticker",
         auto_adjust=True,

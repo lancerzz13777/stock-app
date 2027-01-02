@@ -253,6 +253,24 @@ class ServerCare(unittest.TestCase):
             with mock.patch.object(bot.wallet, "live_prices", return_value={"SBIN": (1.0, t)}):
                 self.assertTrue(b.trading_today(t + timedelta(minutes=6)))
 
+    def test_a_yahoo_download_leaves_nothing_open(self):
+        import weakref
+        from unittest import mock
+        from screener.config import yahoo_download
+
+        class Handle:
+            pass
+        left = []
+
+        def download(*a, **k):
+            h = Handle()
+            h.me = h  # a cycle, like yfinance's: only the garbage collector frees it
+            left.append(weakref.ref(h))
+            return "prices"
+        with mock.patch("yfinance.download", download):
+            self.assertEqual(yahoo_download(["X.NS"]), "prices")
+        self.assertIsNone(left[0]())
+
     def test_the_dashboard_key_never_reaches_the_log(self):
         from unittest import mock
         from screener import bot

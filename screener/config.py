@@ -33,6 +33,25 @@ def _private_yfinance_cache() -> None:
 
 _private_yfinance_cache()
 
+try:  # Linux allows a process 1,024 open files by default; several downloads at once come close to that
+    import resource
+    _hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (8192 if _hard == resource.RLIM_INFINITY else min(8192, _hard), _hard))
+except ImportError:  # Windows has no such limit
+    pass
+
+
+def yahoo_download(*args, **kwargs):
+    """yf.download, then closes what it left open: about 200 files per 100 stocks, held until Python's next cleanup.
+    At the limit nothing opens any more, neither the internet nor bot.log (28 Dec 2026 - 1 Jan 2027)."""
+    import gc
+
+    import yfinance as yf
+    try:
+        return yf.download(*args, **kwargs)
+    finally:
+        gc.collect()
+
 
 def load_config(path: str | Path = ROOT / "config.yaml") -> dict:
     load_dotenv(ROOT / ".env")  # secrets become os.environ values; never stored in code

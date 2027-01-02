@@ -251,3 +251,13 @@ x 8 market moods. Choose on 2016-21 (t >= 3), then 2022-24 (t >= 2), then 2025-2
 - Buying at 9:30 instead of the 9:15 open, 10 gap-down days of 5-minute data: +0.36% vs +0.45% before costs on average,
   so the bot's later buy costs little. 10 days are too few to be sure.
 - Everything else, including every short and every rule for normal days, loses after costs in the later years.
+
+## Skipped price checks were too many open files, not the internet (2 Jan 2027)
+- **Seen:** 28 Dec-1 Jan the agents skipped 12-22 price checks a day ("0 of 100 stocks"), news feeds failed too, and the
+  skip lines were in systemd's journal but not in `bot.log`, so the health check said all fine.
+- **Cause:** yfinance leaves files open after each download (measured on the laptop: about 200 per 100 stocks) until Python
+  next cleans up. With several downloads at once the bot fits that pattern of hitting Linux's 1,024 limit: then no
+  connection and no log line can be opened. The limit error itself was never logged, so this is inferred.
+- **Fix:** every Yahoo download goes through `config.yahoo_download`, which cleans up straight after (stays flat at 136),
+  and the limit is raised to 8,192. Confirm on the next trading day: the journal should show almost no skipped checks.
+- **Results:** 1 Jan's three Gap Bot trades were settled on the real candles and no stop was touched, so they stand.

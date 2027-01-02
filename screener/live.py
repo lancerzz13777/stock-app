@@ -19,7 +19,7 @@ import pandas as pd
 import requests
 
 from . import ui
-from .config import ROOT
+from .config import ROOT, yahoo_download
 
 IST = ZoneInfo("Asia/Kolkata")
 INSTRUMENTS_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
@@ -33,12 +33,11 @@ class YahooSource:
     live = False
 
     def quotes(self, symbols: list[str]) -> dict:
-        import yfinance as yf
         symbols = sorted(set(symbols))
         if not symbols:
             return {}
-        raw = yf.download([f"{s}.NS" for s in symbols], period="1d", interval="1m", group_by="ticker",
-                          auto_adjust=False, progress=False, threads=True)
+        raw = yahoo_download([f"{s}.NS" for s in symbols], period="1d", interval="1m", group_by="ticker",
+                             auto_adjust=False, progress=False, threads=True)
         out = {}
         if raw is None or raw.empty:
             return out

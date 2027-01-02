@@ -16,9 +16,9 @@ from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import yfinance as yf
 
 from .charges import side_charges
+from .config import yahoo_download
 
 IST = ZoneInfo("Asia/Kolkata")
 TICK = 0.05
@@ -99,8 +99,8 @@ def fetch_bars(symbols: list[str], cfg: dict, period: str) -> dict[str, pd.DataF
     size = cfg["data"]["batch_size"]
     for i in range(0, len(symbols), size):
         batch = symbols[i:i + size]
-        raw = yf.download([f"{s}.NS" for s in batch], period=period, interval=cfg["intraday"]["interval"],
-                          group_by="ticker", auto_adjust=False, prepost=False, threads=True, progress=False)
+        raw = yahoo_download([f"{s}.NS" for s in batch], period=period, interval=cfg["intraday"]["interval"],
+                             group_by="ticker", auto_adjust=False, prepost=False, threads=True, progress=False)
         if raw is None or raw.empty:
             continue
         for s in batch:
